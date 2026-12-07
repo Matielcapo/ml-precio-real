@@ -1,0 +1,58 @@
+{
+  "manifest_version": 3,
+  "name": "ML Precio Real (Compra Internacional)",
+  "short_name": "ML Precio Real",
+  "version": "1.4.0",
+  "description": "Calcula y muestra el precio final real (producto + impuestos de importación + envío) directamente en Mercado Libre Argentina.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "ML Precio Real (Compra Internacional)",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://*.mercadolibre.com.ar/*",
+    "https://api.mercadolibre.com/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.mercadolibre.com.ar/*"
+      ],
+      "js": [
+        "src/pageBridge.js"
+      ],
+      "run_at": "document_end",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://*.mercadolibre.com.ar/*"
+      ],
+      "js": [
+        "src/content.js"
+      ],
+      "css": [
+        "src/styles.css"
+      ],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    }
+  ]
+}

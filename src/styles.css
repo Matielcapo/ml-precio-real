@@ -1,0 +1,195 @@
+/* ML Precio Real (Compra Internacional) — Estilos nativos integrados a Andes UI */
+
+.mlpr-inline-host {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  margin-left: 6px;
+  line-height: 1;
+  position: relative;
+  font-family: "Proxima Nova", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+/* Indicador sutil de carga junto al precio */
+.mlpr-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(52, 131, 250, 0.22);
+  border-top-color: #3483fa;
+  border-radius: 50%;
+  animation: mlpr-spin 0.75s linear infinite;
+  box-sizing: border-box;
+}
+
+.mlpr-inline-host--compact .mlpr-spinner {
+  width: 12px;
+  height: 12px;
+  border-width: 1.8px;
+}
+
+@keyframes mlpr-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.mlpr-price-loading {
+  opacity: 0.78;
+  transition: opacity 0.2s ease;
+}
+
+/* Botón discreto (i) junto al precio reemplazado (siempre verde = Exacto ML) */
+.mlpr-info-btn,
+.mlpr-info-btn--exact {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(0, 166, 80, 0.6);
+  background: rgba(0, 166, 80, 0.08);
+  color: #008744;
+  font-size: 11px;
+  font-weight: 700;
+  font-style: normal;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  box-sizing: border-box;
+  vertical-align: middle;
+  user-select: none;
+}
+
+.mlpr-inline-host--compact .mlpr-info-btn {
+  width: 16px;
+  height: 16px;
+  font-size: 10px;
+}
+
+.mlpr-info-btn:hover,
+.mlpr-info-btn:focus-visible,
+.mlpr-info-btn[aria-expanded="true"],
+.mlpr-info-btn--exact:hover,
+.mlpr-info-btn--exact:focus-visible,
+.mlpr-info-btn--exact[aria-expanded="true"] {
+  background: #00a650;
+  border-color: #00a650;
+  color: #ffffff;
+  outline: none;
+}
+
+/* Tooltip flotante montado en document.body para evitar recortes de overflow:hidden */
+#mlpr-floating-tooltip {
+  position: fixed;
+  z-index: 2147483640;
+  width: 280px;
+  max-width: calc(100vw - 24px);
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #ffffff;
+  color: rgba(0, 0, 0, 0.9);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06);
+  font-family: "Proxima Nova", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+  box-sizing: border-box;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(4px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+#mlpr-floating-tooltip.mlpr-tooltip--visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.mlpr-tt-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.mlpr-tt-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(0, 0, 0, 0.9);
+  margin: 0;
+  line-height: 1.3;
+}
+
+.mlpr-tt-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+}
+
+.mlpr-tt-badge--exact {
+  background: rgba(0, 166, 80, 0.12);
+  color: #007a3d;
+}
+
+.mlpr-tt-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mlpr-tt-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: rgba(0, 0, 0, 0.68);
+}
+
+.mlpr-tt-row strong {
+  color: rgba(0, 0, 0, 0.88);
+  font-weight: 600;
+}
+
+.mlpr-tt-row--free strong {
+  color: #00a650;
+}
+
+.mlpr-tt-divider {
+  height: 1px;
+  background: rgba(0, 0, 0, 0.08);
+  margin: 7px 0;
+}
+
+.mlpr-tt-row--total {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: rgba(0, 0, 0, 0.92);
+}
+
+.mlpr-tt-row--total strong {
+  font-size: 14px;
+  font-weight: 700;
+  color: #007a3d;
+}
+
+.mlpr-tt-footnote {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(0, 0, 0, 0.08);
+  font-size: 11px;
+  color: rgba(0, 0, 0, 0.52);
+  line-height: 1.35;
+}

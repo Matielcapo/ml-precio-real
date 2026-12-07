@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ML Precio Real (Compra Internacional)</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <div class="brand-badge">$</div>
+      <div>
+        <h1 class="brand-title">ML Precio Real</h1>
+        <p class="brand-sub">Compra Internacional · Argentina</p>
+      </div>
+    </div>
+    <span class="version">v1.4.0</span>
+  </header>
+
+  <main class="content">
+    <section class="card">
+      <div class="toggle-row">
+        <div>
+          <div class="label-main" id="stateLabel">Extensión activada</div>
+          <div class="label-sub">Muestra el precio final con impuestos en catálogo y fichas</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="toggleEnabled" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="cache-header">
+        <div>
+          <div class="label-main">Caché local (30 min)</div>
+          <div class="label-sub" id="cacheStatsText">0 publicaciones en caché</div>
+        </div>
+        <button type="button" id="btnClearCache" class="btn-secondary">Limpiar caché</button>
+      </div>
+
+      <button type="button" id="btnCopyDiagnostic" class="btn-secondary btn-diag">
+        Copiar diagnóstico (para reportar errores)
+      </button>
+      <div id="statusToast" class="status-toast" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>
