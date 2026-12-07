@@ -2,6 +2,8 @@
 
 Extensión open-source (Manifest V3) para **Chrome, Edge y Brave** que calcula en segundo plano el **precio final real exacto** (producto + impuestos de importación + envío) en publicaciones de **Compra Internacional** de Mercado Libre Argentina (`mercadolibre.com.ar`) y reemplaza el precio principal en el lugar, tanto en el catálogo/búsquedas como en las fichas de producto.
 
+![Demo de ML Precio Real](assets/demo.gif)
+
 ---
 
 ## Qué hace
