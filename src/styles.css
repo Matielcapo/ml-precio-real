@@ -191,12 +191,3 @@
   font-weight: 700;
   color: #007a3d;
 }
-
-.mlpr-tt-footnote {
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px dashed rgba(0, 0, 0, 0.08);
-  font-size: 11px;
-  color: rgba(0, 0, 0, 0.52);
-  line-height: 1.35;
-}

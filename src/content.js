@@ -213,11 +213,6 @@
       shippingDisplay = 'A confirmar';
     }
 
-    const footnote =
-      result.source === 'level2_checkout_api'
-        ? 'Verificado directamente en el checkout de Mercado Libre.'
-        : 'Calculado con datos oficiales de Mercado Libre.';
-
     return `
       <div class="mlpr-tt-header">
         <p class="mlpr-tt-title">Precio final con impuestos y envío incluido</p>
@@ -242,7 +237,6 @@
         <span>Total final</span>
         <strong>${escapeHtml(formatMoneyDisplay(result.totalPrice, currency))}</strong>
       </div>
-      <div class="mlpr-tt-footnote">${escapeHtml(footnote)}</div>
     `;
   }
 
