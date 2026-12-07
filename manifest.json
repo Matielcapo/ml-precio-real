@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ML Precio Real (Compra Internacional)",
   "short_name": "ML Precio Real",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Calcula y muestra el precio final real (producto + impuestos de importación + envío) directamente en Mercado Libre Argentina.",
   "icons": {
     "16": "icons/icon16.png",

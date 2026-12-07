@@ -298,6 +298,7 @@
     }
     if (activeTooltipBtn) {
       activeTooltipBtn.setAttribute('aria-expanded', 'false');
+      activeTooltipBtn.classList.remove('mlpr-info-btn--hover');
       activeTooltipBtn = null;
     }
     tooltipPinned = false;
@@ -310,19 +311,83 @@
     }, 160);
   }
 
-  // Cerrar tooltip al hacer clic afuera, presionar Escape o scrollear
-  document.addEventListener('click', (e) => {
-    if (!activeTooltipBtn) return;
-    const target = e.target;
-    if (
-      target === activeTooltipBtn ||
-      activeTooltipBtn.contains(target) ||
-      (tooltipEl && tooltipEl.contains(target))
-    ) {
-      return;
+  // Fallback para tarjetas del catálogo donde Mercado Libre pone un enlace <a> estirado encima de la tarjeta
+  function findInfoBtnAtPoint(target, clientX, clientY) {
+    if (!(target instanceof Element)) return null;
+    const direct = target.closest('.mlpr-info-btn');
+    if (direct) return direct;
+    const card = target.closest('.poly-card, .ui-search-layout__item, .andes-card');
+    if (!card) return null;
+    const btns = card.querySelectorAll('.mlpr-info-btn');
+    for (const btn of btns) {
+      const r = btn.getBoundingClientRect();
+      if (
+        clientX >= r.left - 4 &&
+        clientX <= r.right + 4 &&
+        clientY >= r.top - 4 &&
+        clientY <= r.bottom + 4
+      ) {
+        return btn;
+      }
     }
-    hideTooltip();
-  });
+    return null;
+  }
+
+  let overlayHoveredBtn = null;
+  document.addEventListener(
+    'mousemove',
+    (e) => {
+      const hitBtn = findInfoBtnAtPoint(e.target, e.clientX, e.clientY);
+      if (hitBtn) {
+        if (overlayHoveredBtn !== hitBtn) {
+          if (overlayHoveredBtn) overlayHoveredBtn.classList.remove('mlpr-info-btn--hover');
+          overlayHoveredBtn = hitBtn;
+          hitBtn.classList.add('mlpr-info-btn--hover');
+          const data = buttonDataMap.get(hitBtn);
+          if (data) showTooltip(hitBtn, data, tooltipPinned && activeTooltipBtn === hitBtn);
+        }
+      } else if (overlayHoveredBtn) {
+        overlayHoveredBtn.classList.remove('mlpr-info-btn--hover');
+        overlayHoveredBtn = null;
+        if (!tooltipPinned && !(e.target instanceof Element && e.target.closest('#mlpr-floating-tooltip'))) {
+          scheduleHideTooltip();
+        }
+      }
+    },
+    { passive: true }
+  );
+
+  // Interceptar clic sobre (i) en fase de captura para evitar que el link estirado de la tarjeta navegue
+  document.addEventListener(
+    'click',
+    (e) => {
+      const hitBtn = findInfoBtnAtPoint(e.target, e.clientX, e.clientY);
+      if (hitBtn) {
+        const data = buttonDataMap.get(hitBtn);
+        if (data) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (activeTooltipBtn === hitBtn && tooltipPinned) {
+            hideTooltip();
+          } else {
+            showTooltip(hitBtn, data, true);
+          }
+          return;
+        }
+      }
+      if (!activeTooltipBtn) return;
+      const target = e.target;
+      if (
+        target === activeTooltipBtn ||
+        activeTooltipBtn.contains(target) ||
+        (tooltipEl && tooltipEl.contains(target))
+      ) {
+        return;
+      }
+      hideTooltip();
+    },
+    true
+  );
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && activeTooltipBtn) {
