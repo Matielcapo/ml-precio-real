@@ -535,7 +535,7 @@ function extractBalancedJson(str, startIdx, maxLen = 2500000) {
  *     * window.__PRELOADED_STATE__ = {...}
  *     * JSON.parse("...") asociado a dichos estados
  */
-function extractEmbeddedJsonBlocks(html) {
+export function extractEmbeddedJsonBlocks(html) {
   const blocks = [];
   if (typeof html !== 'string' || !html) return blocks;
 

@@ -4,6 +4,7 @@ import {
   sanitizeForDiagnostics,
   sanitizeUrlForDiagnostics,
 } from './mlParser.js';
+import { createCartGuard } from './cartGuard.js';
 
 const CACHE_STORAGE_KEY = 'mlpr_price_cache';
 const SETTINGS_STORAGE_KEY = 'mlpr_settings';
@@ -32,6 +33,17 @@ let cachePersistTimer = null;
 let cachedCsrfToken = null;
 let cachedCsrfAt = 0;
 let csrfInFlightPromise = null;
+
+// Guardián de carrito: snapshot previo, limpieza exacta y recuperación ante cierres/crashes
+const cartGuard = createCartGuard({
+  fetchFn: async (url, opts) => {
+    const { response } = await fetchWithTimeout(url, opts, FETCH_TIMEOUT_MS, 7);
+    return response;
+  },
+  storage: chrome.storage.local,
+  getCsrf: () => getValidCachedCsrf(),
+  setCsrf: (tok) => setCachedCsrf(tok),
+});
 
 let activeFetches = 0;
 const fetchWaitQueue = [];
@@ -599,99 +611,122 @@ async function fetchExactCheckoutViaApi(req, tabId) {
   if (resolvedShipOpt) params.shippingOptionId = resolvedShipOpt;
   trace.hasCsrf = Boolean(params.csrf);
 
-  // Paso 1: POST /gz/checkout/start/api/init
-  let initUrl = buildCheckoutInitUrl(params);
-  trace.step1Url = sanitizeUrlForDiagnostics(initUrl);
-  let initRes = await postCheckoutInit(initUrl, tabId, params.csrf, priority);
+  // Envolver inicio de checkout + lectura de resumen + limpieza de carrito con lock por itemId
+  return cartGuard.withItemLock(params.itemId, async () => {
+    const guardStart = await cartGuard.beginVerification({
+      itemId: params.itemId,
+      variationId: params.variationId,
+      addedQty: 1,
+    });
+    let didCallCheckoutInit = false;
+    let parsedResult = null;
+    let cartCleanup = { status: 'not_needed', error: null };
 
-  // Si dio 403, refrescar _csrf desde la ficha real de www.mercadolibre.com.ar y reintentar 1 vez
-  if ((!initRes.ok || !initRes.json?.deeplink) && !trace.fetchedPdpForm && req.itemUrl) {
-    if (initRes.status === 403) {
-      clearCachedCsrf();
-    }
-    const fromHtml = await fetchBuyboxParamsFromPdpHtml(req.itemUrl, priority);
-    trace.fetchedPdpForm = true;
-    trace.pdpFetchStatus = fromHtml?.status ?? null;
-    if (fromHtml?.csrf) {
-      setCachedCsrf(fromHtml.csrf);
-      trace.csrfSource = 'pdp_html_retry';
-    }
-    if (fromHtml?.itemId || fromHtml?.csrf) {
-      params = {
-        ...params,
-        itemId: fromHtml.itemId || params.itemId,
-        shippingOptionId: fromHtml.shippingOptionId || params.shippingOptionId,
-        parentUrl: fromHtml.parentUrl || params.parentUrl,
-        csrf: fromHtml.csrf || null,
-      };
-      trace.hasCsrf = Boolean(params.csrf);
-      initUrl = buildCheckoutInitUrl(params);
+    try {
+      // Paso 1: POST /gz/checkout/start/api/init
+      let initUrl = buildCheckoutInitUrl(params);
       trace.step1Url = sanitizeUrlForDiagnostics(initUrl);
-      initRes = await postCheckoutInit(initUrl, tabId, params.csrf, priority);
+      didCallCheckoutInit = true;
+      let initRes = await postCheckoutInit(initUrl, tabId, params.csrf, priority);
+
+      // Si dio 403, refrescar _csrf desde la ficha real de www.mercadolibre.com.ar y reintentar 1 vez
+      if ((!initRes.ok || !initRes.json?.deeplink) && !trace.fetchedPdpForm && req.itemUrl) {
+        if (initRes.status === 403) {
+          clearCachedCsrf();
+        }
+        const fromHtml = await fetchBuyboxParamsFromPdpHtml(req.itemUrl, priority);
+        trace.fetchedPdpForm = true;
+        trace.pdpFetchStatus = fromHtml?.status ?? null;
+        if (fromHtml?.csrf) {
+          setCachedCsrf(fromHtml.csrf);
+          trace.csrfSource = 'pdp_html_retry';
+        }
+        if (fromHtml?.itemId || fromHtml?.csrf) {
+          params = {
+            ...params,
+            itemId: fromHtml.itemId || params.itemId,
+            shippingOptionId: fromHtml.shippingOptionId || params.shippingOptionId,
+            parentUrl: fromHtml.parentUrl || params.parentUrl,
+            csrf: fromHtml.csrf || null,
+          };
+          trace.hasCsrf = Boolean(params.csrf);
+          initUrl = buildCheckoutInitUrl(params);
+          trace.step1Url = sanitizeUrlForDiagnostics(initUrl);
+          initRes = await postCheckoutInit(initUrl, tabId, params.csrf, priority);
+        }
+      }
+
+      trace.step1Status = initRes.status;
+      trace.step1ErrorBody = initRes.errorBody || null;
+      trace.usedSameOrigin = initRes.usedSameOrigin;
+      trace.step1Keys = initRes.json ? Object.keys(initRes.json).slice(0, 12) : [];
+      if (initRes.error) trace.error = initRes.error;
+
+      const deeplinkRaw = initRes.json?.deeplink || null;
+      if (!deeplinkRaw || typeof deeplinkRaw !== 'string') {
+        trace.durationMs = Date.now() - startedAt;
+        trace.blockedReason = initRes.ok ? 'no_deeplink_in_init_json' : `init_http_${initRes.status || 'err'}`;
+      } else {
+        let deeplinkUrl = null;
+        try {
+          deeplinkUrl = new URL(deeplinkRaw, 'https://www.mercadolibre.com.ar').href;
+        } catch {
+          trace.durationMs = Date.now() - startedAt;
+          trace.blockedReason = 'invalid_deeplink';
+        }
+
+        if (deeplinkUrl) {
+          trace.step2Url = sanitizeUrlForDiagnostics(deeplinkUrl);
+
+          // Paso 2: GET deeplink (/checkout/review/onestep?session_id=...) — puro HTML SSR, 0 pestañas
+          try {
+            const { response: r2 } = await fetchWithTimeout(
+              deeplinkUrl,
+              {
+                method: 'GET',
+                credentials: 'include',
+                redirect: 'follow',
+                headers: {
+                  Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+                },
+              },
+              FETCH_TIMEOUT_MS,
+              priority
+            );
+
+            trace.step2Status = r2.status;
+            trace.durationMs = Date.now() - startedAt;
+
+            if (!r2.ok) {
+              trace.blockedReason = `onestep_http_${r2.status}`;
+            } else {
+              const html2 = await r2.text();
+              const finalUrl2 = r2.url || deeplinkUrl;
+              parsedResult = parseCheckoutReviewResponse(html2, finalUrl2, basePrice, currency);
+              trace.found = Boolean(parsedResult.found);
+              trace.blockedReason = parsedResult.blockedReason;
+              trace.parsedDebug = parsedResult.debug;
+            }
+          } catch (err) {
+            trace.durationMs = Date.now() - startedAt;
+            trace.error = err?.name === 'AbortError' ? 'timeout' : String(err?.message || err);
+          }
+        }
+      }
+    } finally {
+      // Limpieza segura SIEMPRE (éxito, error, timeout o producto no disponible)
+      if (guardStart?.op && didCallCheckoutInit) {
+        try {
+          cartCleanup = await cartGuard.cleanupOperation(guardStart.op);
+        } catch (cleanupErr) {
+          cartCleanup = { status: 'failed_retry_scheduled', error: String(cleanupErr?.message || cleanupErr) };
+        }
+        trace.cartCleanup = cartCleanup;
+      }
     }
-  }
 
-  trace.step1Status = initRes.status;
-  trace.step1ErrorBody = initRes.errorBody || null;
-  trace.usedSameOrigin = initRes.usedSameOrigin;
-  trace.step1Keys = initRes.json ? Object.keys(initRes.json).slice(0, 12) : [];
-  if (initRes.error) trace.error = initRes.error;
-
-  const deeplinkRaw = initRes.json?.deeplink || null;
-  if (!deeplinkRaw || typeof deeplinkRaw !== 'string') {
-    trace.durationMs = Date.now() - startedAt;
-    trace.blockedReason = initRes.ok ? 'no_deeplink_in_init_json' : `init_http_${initRes.status || 'err'}`;
-    return { trace, parsed: null, resolvedItemId: params.itemId };
-  }
-
-  let deeplinkUrl;
-  try {
-    deeplinkUrl = new URL(deeplinkRaw, 'https://www.mercadolibre.com.ar').href;
-  } catch {
-    trace.durationMs = Date.now() - startedAt;
-    trace.blockedReason = 'invalid_deeplink';
-    return { trace, parsed: null, resolvedItemId: params.itemId };
-  }
-
-  trace.step2Url = sanitizeUrlForDiagnostics(deeplinkUrl);
-
-  // Paso 2: GET deeplink (/checkout/review/onestep?session_id=...) — puro HTML SSR, 0 pestañas
-  try {
-    const { response: r2 } = await fetchWithTimeout(
-      deeplinkUrl,
-      {
-        method: 'GET',
-        credentials: 'include',
-        redirect: 'follow',
-        headers: {
-          Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-        },
-      },
-      FETCH_TIMEOUT_MS,
-      priority
-    );
-
-    trace.step2Status = r2.status;
-    trace.durationMs = Date.now() - startedAt;
-
-    if (!r2.ok) {
-      trace.blockedReason = `onestep_http_${r2.status}`;
-      return { trace, parsed: null, resolvedItemId: params.itemId };
-    }
-
-    const html2 = await r2.text();
-    const finalUrl2 = r2.url || deeplinkUrl;
-    const parsed = parseCheckoutReviewResponse(html2, finalUrl2, basePrice, currency);
-    trace.found = Boolean(parsed.found);
-    trace.blockedReason = parsed.blockedReason;
-    trace.parsedDebug = parsed.debug;
-
-    return { trace, parsed, resolvedItemId: params.itemId };
-  } catch (err) {
-    trace.durationMs = Date.now() - startedAt;
-    trace.error = err?.name === 'AbortError' ? 'timeout' : String(err?.message || err);
-    return { trace, parsed: null, resolvedItemId: params.itemId };
-  }
+    return { trace, parsed: parsedResult, resolvedItemId: params.itemId, cartCleanup };
+  });
 }
 
 async function runLevel2Probes(req, partialState, tabId) {
@@ -1014,13 +1049,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const stored = await chrome.storage.local.get(LAST_DIAG_STORAGE_KEY);
             diag = stored[LAST_DIAG_STORAGE_KEY] || null;
           }
+          const cartGuardStatus = await cartGuard.getStatus();
           sendResponse({
             ok: true,
             data: {
               ...(diag || {}),
               lastListingTraces,
+              cartGuardStatus,
             },
           });
+          break;
+        }
+
+        case 'RECOVER_CART_CLEANUPS': {
+          const recovered = await cartGuard.recoverPendingCleanups();
+          sendResponse({ ok: true, data: recovered });
           break;
         }
 
@@ -1037,4 +1080,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabDiagnostics.delete(tabId);
+  // Si se cerró una pestaña durante una verificación, recuperar limpiezas pendientes de forma segura
+  cartGuard.recoverPendingCleanups().catch(() => {});
 });
+
+chrome.runtime.onStartup.addListener(() => {
+  cartGuard.recoverPendingCleanups().catch(() => {});
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  cartGuard.recoverPendingCleanups().catch(() => {});
+});
+
+// Recuperación segura al despertar el Service Worker MV3
+cartGuard.recoverPendingCleanups().catch(() => {});
