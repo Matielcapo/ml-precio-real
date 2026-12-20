@@ -34,15 +34,98 @@ let cachedCsrfToken = null;
 let cachedCsrfAt = 0;
 let csrfInFlightPromise = null;
 
-// Guardián de carrito: snapshot previo, limpieza exacta y recuperación ante cierres/crashes
+// Controlador de 1 sola pestaña inactiva controlada para limpieza segura del carrito por DOM (v1.4.4)
+const controlledCleanupTabIds = new Set();
+
+function waitForTabComplete(tabId, timeoutMs = 12000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve(ok);
+    };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info.status === 'complete') finish(true);
+    };
+    const onRemoved = (id) => {
+      if (id === tabId) finish(false);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+
+    chrome.tabs.get(tabId, (tab) => {
+      if (chrome.runtime.lastError || !tab) finish(false);
+      else if (tab.status === 'complete') finish(true);
+    });
+  });
+}
+
+function sendCartCleanupToTab(tabId, ops) {
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, { type: 'CLEANUP_CART_DOM_ITEMS', ops }, (res) => {
+      if (chrome.runtime.lastError) {
+        resolve({ ok: false, error: chrome.runtime.lastError.message, results: [] });
+        return;
+      }
+      resolve(res || { ok: false, error: 'empty_cart_cleaner_response', results: [] });
+    });
+  });
+}
+
+async function runDomCleanupInCartTab(ops) {
+  let tabId = null;
+  try {
+    const created = await chrome.tabs.create({
+      url: 'https://www.mercadolibre.com.ar/gz/cart',
+      active: false,
+      pinned: false,
+    });
+    tabId = created?.id ?? null;
+    if (tabId === null) {
+      return { ok: false, error: 'failed_to_create_cleanup_tab', results: [] };
+    }
+    controlledCleanupTabIds.add(tabId);
+
+    const loaded = await waitForTabComplete(tabId, 12000);
+    if (!loaded) {
+      return { ok: false, error: 'cleanup_tab_load_timeout', results: [] };
+    }
+
+    // Dar un breve margen para que el content script cartCleaner.js monte su listener
+    let res = await sendCartCleanupToTab(tabId, ops);
+    if (!res.ok && /Receiving end does not exist/i.test(res.error || '')) {
+      await new Promise((r) => setTimeout(r, 400));
+      res = await sendCartCleanupToTab(tabId, ops);
+    }
+    return res;
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err), results: [] };
+  } finally {
+    if (tabId !== null) {
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch {
+        // la pestaña ya pudo cerrarse
+      }
+      controlledCleanupTabIds.delete(tabId);
+    }
+  }
+}
+
+// Guardián de carrito simplificado: snapshot previo + limpieza por DOM en lote (1 sola pestaña cerrada en finally)
 const cartGuard = createCartGuard({
   fetchFn: async (url, opts) => {
     const { response } = await fetchWithTimeout(url, opts, FETCH_TIMEOUT_MS, 7);
     return response;
   },
   storage: chrome.storage.local,
-  getCsrf: () => getValidCachedCsrf(),
-  setCsrf: (tok) => setCachedCsrf(tok),
+  runDomCleanupInCartTab,
+  batchDebounceMs: 1600,
 });
 
 let activeFetches = 0;
@@ -615,6 +698,7 @@ async function fetchExactCheckoutViaApi(req, tabId) {
   return cartGuard.withItemLock(params.itemId, async () => {
     const guardStart = await cartGuard.beginVerification({
       itemId: params.itemId,
+      productId: req.productId || null,
       variationId: params.variationId,
       addedQty: 1,
     });
@@ -714,12 +798,12 @@ async function fetchExactCheckoutViaApi(req, tabId) {
         }
       }
     } finally {
-      // Limpieza segura SIEMPRE (éxito, error, timeout o producto no disponible)
+      // Limpieza segura por DOM en lote SIEMPRE (éxito, error, timeout o producto no disponible)
       if (guardStart?.op && didCallCheckoutInit) {
         try {
-          cartCleanup = await cartGuard.cleanupOperation(guardStart.op);
+          cartCleanup = await cartGuard.finishVerification(guardStart.op);
         } catch (cleanupErr) {
-          cartCleanup = { status: 'failed_retry_scheduled', error: String(cleanupErr?.message || cleanupErr) };
+          cartCleanup = { status: 'cleanup_schedule_error', error: String(cleanupErr?.message || cleanupErr) };
         }
         trace.cartCleanup = cartCleanup;
       }
@@ -1080,7 +1164,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabDiagnostics.delete(tabId);
-  // Si se cerró una pestaña durante una verificación, recuperar limpiezas pendientes de forma segura
+  if (controlledCleanupTabIds.has(tabId)) {
+    controlledCleanupTabIds.delete(tabId);
+    return;
+  }
+  // Si se cerró una pestaña del usuario durante una verificación, recuperar pendientes de forma segura
   cartGuard.recoverPendingCleanups().catch(() => {});
 });
 

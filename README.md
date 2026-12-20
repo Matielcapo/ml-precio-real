@@ -38,7 +38,7 @@ Extensión open-source (Manifest V3) para **Chrome, Edge y Brave** que calcula e
 ## Privacidad y seguridad
 
 - **Cero servidores externos y cero analíticas:** La extensión solo se comunica con `mercadolibre.com.ar` y `api.mercadolibre.com` directamente desde tu navegador.
-- **No modifica tu carrito ni confirma compras:** Únicamente consulta la vista previa del resumen de compra para leer el desglose de impuestos y envío.
+- **No altera tus compras del carrito:** Antes de consultar, registra qué productos ya tenías en el carrito y luego retira automáticamente únicamente los ítems consultados mediante una limpieza controlada que nunca toca tus compras preexistentes ni tus variantes.
 - **100% auditable:** Código JavaScript plano sin bundlers ni ofuscación.
 
 ---
@@ -53,7 +53,9 @@ ml-precio-real/
 │   ├── pageBridge.js    # Lector en mundo MAIN del estado embebido de la página
 │   ├── content.js       # Detección internacional, reemplazo in-place, tooltip y observer
 │   ├── styles.css       # Estilos nativos Andes UI (spinner, botón (i) verde, tooltip)
-│   ├── background.js    # Service Worker: checkout 2-step puro fetch, cola priorizada y caché
+│   ├── background.js    # Service Worker: verificación de precios, caché y coordinación de limpieza
+│   ├── cartGuard.js     # Snapshot de productos preexistentes y journal persistente de limpieza
+│   ├── cartCleaner.js   # Limpieza segura por DOM en /gz/cart* (icon-delete_bin)
 │   ├── mlParser.js      # Parser rápido del resumen de checkout y sanitización
 │   ├── popup.html       # Popup minimalista (ON/OFF, caché y diagnóstico)
 │   ├── popup.css        # Estilos del popup
