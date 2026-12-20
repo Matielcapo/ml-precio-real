@@ -2,12 +2,17 @@ import { extractEmbeddedJsonBlocks, sanitizeUrlForDiagnostics } from './mlParser
 
 export const PENDING_CLEANUP_STORAGE_KEY = 'mlpr_pending_cart_cleanups';
 const MAX_CLEANUP_ATTEMPTS = 3;
-const STALE_MANUAL_REVIEW_MS = 24 * 60 * 60 * 1000; // 24 horas
+const MAX_DIAGNOSTIC_CANDIDATES = 40;
 
 const CART_URLS = [
   'https://www.mercadolibre.com.ar/gz/cart/v2',
   'https://www.mercadolibre.com.ar/gz/cart',
 ];
+
+const NON_CART_SECTION_RE =
+  /(recommend|carousel|saved_for_later|saved|wishlist|history|related|upsell|cross_sell|suggestions|pendingTracks|melidata|tracking)/i;
+const DELETE_ACTION_RE = /(delete|remove|eliminar|trash|discard)/i;
+const QUANTITY_ACTION_RE = /(quantity|update_qty|change_qty|cantidad|stepper|update_item)/i;
 
 export function normalizeCartVariation(v) {
   if (v === null || v === undefined) return '';
@@ -53,43 +58,89 @@ function extractActionDescriptor(obj) {
     return null;
   }
 
-  const method = String(obj.method || obj.http_method || obj.httpMethod || 'POST').toUpperCase();
-  const body = obj.body && typeof obj.body === 'object' ? obj.body : obj.payload && typeof obj.payload === 'object' ? obj.payload : null;
+  const rawMethod = obj.method || obj.http_method || obj.httpMethod || null;
+  const method = rawMethod ? String(rawMethod).trim().toUpperCase() : 'POST';
+  const body =
+    obj.body && typeof obj.body === 'object'
+      ? obj.body
+      : obj.payload && typeof obj.payload === 'object'
+        ? obj.payload
+        : obj.params && typeof obj.params === 'object'
+          ? obj.params
+          : null;
 
-  return { url: resolvedUrl, method, body };
+  return {
+    url: resolvedUrl,
+    method,
+    explicitMethod: Boolean(rawMethod),
+    body,
+  };
 }
 
-function extractActionByKeywords(node, keywordsRegex) {
-  if (!node || typeof node !== 'object') return null;
+/**
+ * Busca acciones reales de eliminación o cambio de cantidad dentro de una polycard o ítem de carrito
+ * (sin inventar endpoints). También recolecta pistas sanitizadas para diagnóstico.
+ */
+function discoverActionsInNode(rootNode) {
+  let deleteAction = null;
+  let quantityAction = null;
+  const actionHints = [];
 
-  // Buscar en propiedades directas (ej. remove, delete, delete_action, quantity_action)
-  for (const [k, v] of Object.entries(node)) {
-    if (!v || typeof v !== 'object') continue;
-    if (keywordsRegex.test(k)) {
-      const desc = extractActionDescriptor(v);
-      if (desc) return desc;
-      if (v.action && typeof v.action === 'object') {
-        const nested = extractActionDescriptor(v.action);
-        if (nested) return nested;
+  if (!rootNode || typeof rootNode !== 'object') {
+    return { deleteAction, quantityAction, actionHints };
+  }
+
+  const visited = new WeakSet();
+  let nodes = 0;
+
+  function recordHint(keyPath, obj, desc) {
+    if (actionHints.length >= 10) return;
+    actionHints.push({
+      path: keyPath,
+      id: typeof obj?.id === 'string' ? obj.id.slice(0, 40) : null,
+      type: typeof obj?.type === 'string' ? obj.type.slice(0, 40) : null,
+      label: typeof obj?.label === 'string' ? obj.label.slice(0, 40) : typeof obj?.text === 'string' ? obj.text.slice(0, 40) : null,
+      method: desc.method,
+      explicitMethod: desc.explicitMethod,
+      url: sanitizeUrlForDiagnostics(desc.url),
+    });
+  }
+
+  function walk(node, keyPath, depth) {
+    if (!node || typeof node !== 'object' || depth > 6 || nodes > 350) return;
+    if (visited.has(node)) return;
+    visited.add(node);
+    nodes += 1;
+
+    if (Array.isArray(node)) {
+      const lim = Math.min(node.length, 40);
+      for (let i = 0; i < lim; i += 1) {
+        walk(node[i], `${keyPath}[${i}]`, depth + 1);
       }
+      return;
+    }
+
+    const hintStr = `${keyPath} ${node.id || ''} ${node.type || ''} ${node.name || ''} ${node.label || ''} ${node.text || ''} ${node.action_type || ''}`;
+    const desc = extractActionDescriptor(node) || (node.action && typeof node.action === 'object' ? extractActionDescriptor(node.action) : null);
+
+    if (desc && /\/cart/i.test(desc.url)) {
+      recordHint(keyPath, node, desc);
+      if (!deleteAction && DELETE_ACTION_RE.test(hintStr)) {
+        deleteAction = desc;
+      } else if (!quantityAction && QUANTITY_ACTION_RE.test(hintStr)) {
+        quantityAction = desc;
+      }
+    }
+
+    for (const [k, v] of Object.entries(node)) {
+      if (!v || typeof v !== 'object') continue;
+      if (/(track|melidata|picture|image|thumbnail|shipping_promise)/i.test(k)) continue;
+      walk(v, keyPath ? `${keyPath}.${k}` : k, depth + 1);
     }
   }
 
-  // Buscar en arrays de acciones (ej. actions: [{ id: "remove", target: "..." }])
-  const actionArrays = [node.actions, node.links, node.buttons, node.quantity?.actions];
-  for (const arr of actionArrays) {
-    if (!Array.isArray(arr)) continue;
-    for (const act of arr) {
-      if (!act || typeof act !== 'object') continue;
-      const hint = `${act.id || ''} ${act.type || ''} ${act.name || ''} ${act.label || ''} ${act.text || ''}`;
-      if (keywordsRegex.test(hint)) {
-        const desc = extractActionDescriptor(act) || extractActionDescriptor(act.action);
-        if (desc) return desc;
-      }
-    }
-  }
-
-  return null;
+  walk(rootNode, '', 0);
+  return { deleteAction, quantityAction, actionHints };
 }
 
 function extractQuantityValue(node) {
@@ -99,6 +150,14 @@ function extractQuantityValue(node) {
     node.quantity?.value,
     node.quantity?.current,
     node.quantity?.amount,
+    node.quantity_selector?.selected,
+    node.quantity_selector?.value,
+    node.stepper?.value,
+    node.stepper?.selected,
+    node.metadata?.quantity,
+    node.item?.quantity?.selected,
+    node.item?.quantity?.value,
+    node.item?.quantity,
     node.quantity,
     node.qty,
     node.selected_quantity,
@@ -106,6 +165,18 @@ function extractQuantityValue(node) {
   for (const c of candidates) {
     if (typeof c === 'number' && Number.isInteger(c) && c >= 0) return c;
     if (typeof c === 'string' && /^\d+$/.test(c.trim())) return Number(c.trim());
+  }
+
+  // Buscar dentro de components[] de PolyCard (ej. { type: 'quantity', value: 1 })
+  if (Array.isArray(node.components)) {
+    for (const comp of node.components) {
+      if (!comp || typeof comp !== 'object') continue;
+      const hint = `${comp.id || ''} ${comp.type || ''}`;
+      if (/(quantity|stepper|qty)/i.test(hint)) {
+        const nested = extractQuantityValue(comp);
+        if (nested !== null) return nested;
+      }
+    }
   }
   return null;
 }
@@ -121,6 +192,14 @@ function extractCartRowId(node, itemId) {
     node.line_id,
     node.lineId,
     node.uuid,
+    node.metadata?.cart_item_id,
+    node.metadata?.cartItemId,
+    node.metadata?.element_id,
+    node.metadata?.elementId,
+    node.metadata?.row_id,
+    node.metadata?.id && normalizeCartItemId(String(node.metadata.id)) !== itemId ? node.metadata.id : null,
+    node.item?.cart_item_id,
+    node.item?.element_id,
     node.id && normalizeCartItemId(String(node.id)) !== itemId ? node.id : null,
   ];
   for (const c of candidates) {
@@ -129,6 +208,59 @@ function extractCartRowId(node, itemId) {
     }
   }
   return null;
+}
+
+function extractItemIdFromNode(node) {
+  if (!node || typeof node !== 'object') return null;
+  const direct =
+    normalizeCartItemId(node.item_id) ||
+    normalizeCartItemId(node.itemId) ||
+    normalizeCartItemId(node.publication_id) ||
+    normalizeCartItemId(node.metadata?.item_id) ||
+    normalizeCartItemId(node.metadata?.itemId) ||
+    normalizeCartItemId(node.metadata?.id) ||
+    normalizeCartItemId(node.item?.item_id) ||
+    normalizeCartItemId(node.item?.id) ||
+    (node.quantity !== undefined || node.quantity_selector !== undefined || Array.isArray(node.components)
+      ? normalizeCartItemId(node.id)
+      : null);
+
+  if (direct) return direct;
+
+  // Último recurso dentro de una polycard: link/url del producto (/MLA-123456 o item_id=MLA123456)
+  const urlCand = node.metadata?.url || node.url || node.permalink || node.item?.permalink || null;
+  if (typeof urlCand === 'string') {
+    const m = urlCand.match(/item_id=(MLA\d+)/i) || urlCand.match(/\/(MLA)-?(\d+)/i);
+    if (m) {
+      return m[2] ? `MLA${m[2]}`.toUpperCase() : m[1].toUpperCase();
+    }
+  }
+  return null;
+}
+
+function extractVariationFromNode(node) {
+  if (!node || typeof node !== 'object') return '';
+  return normalizeCartVariation(
+    node.variation_id ??
+      node.variationId ??
+      node.variation?.id ??
+      node.metadata?.variation_id ??
+      node.metadata?.variationId ??
+      node.item?.variation_id ??
+      node.item?.variationId ??
+      ''
+  );
+}
+
+function extractTitleFromNode(node) {
+  if (!node || typeof node !== 'object') return null;
+  const cand =
+    node.title?.text ||
+    node.title ||
+    node.metadata?.title ||
+    node.item?.title ||
+    null;
+  return typeof cand === 'string' ? cand.slice(0, 100) : null;
 }
 
 function extractCsrfFromHtmlOrJson(bodyText) {
@@ -147,10 +279,232 @@ function extractCsrfFromHtmlOrJson(bodyText) {
   return null;
 }
 
+function isNonPurchasePolycard(group, card) {
+  const groupHint = `${group?.id || ''} ${group?.type || ''} ${group?.section || ''}`;
+  if (NON_CART_SECTION_RE.test(groupHint)) {
+    return 'group_marked_non_cart';
+  }
+  if (!card || typeof card !== 'object') {
+    return 'invalid_polycard';
+  }
+  if (card.state === 'HIDDEN' || card.is_recommendation === true || card.saved_for_later === true) {
+    return 'polycard_hidden_or_saved';
+  }
+  const cardHint = `${card.type || ''} ${card.component_type || ''} ${card.role || ''}`;
+  if (/(recommend|carousel|saved|promo|banner|advertisement|upsell)/i.test(cardHint)) {
+    return 'polycard_non_purchase_type';
+  }
+  return null;
+}
+
+function buildStableRowId(item) {
+  if (item.cartItemId) return `row:${item.cartItemId}`;
+  if (typeof item.groupIndex === 'number' && typeof item.polycardIndex === 'number') {
+    const varPart = normalizeCartVariation(item.variationId);
+    return `pos:g${item.groupIndex}_p${item.polycardIndex}:${item.itemId}|${varPart}`;
+  }
+  return `iv:${item.itemId}|${normalizeCartVariation(item.variationId)}`;
+}
+
+/**
+ * Extrae las filas activas desde la estructura real de Mercado Libre:
+ *   - Prioridad 1: appProps.sharedState.cartList.grouped_items[].polycards[]
+ *   - Prioridad 2: appProps.sharedState.tabData[0].data.grouped_items[].polycards[]
+ * Nunca lee ambas en simultáneo (evita duplicar filas entre cartList y tabData[0].data),
+ * y nunca incluye tabData[1+] (Guardados para después).
+ */
+function parseStructuredCartFromRoot(root, rootSource) {
+  const shared = root?.appProps?.sharedState || root?.sharedState || null;
+  if (!shared || typeof shared !== 'object') return null;
+
+  const cartList = shared.cartList;
+  const tab0Data = Array.isArray(shared.tabData) ? shared.tabData[0]?.data : null;
+
+  let chosenContainer = null;
+  let chosenPath = null;
+  const skippedMirrorSources = [];
+
+  if (cartList && Array.isArray(cartList.grouped_items)) {
+    chosenContainer = cartList;
+    chosenPath = `${rootSource}.appProps.sharedState.cartList`;
+    if (tab0Data && Array.isArray(tab0Data.grouped_items)) {
+      skippedMirrorSources.push(`${rootSource}.appProps.sharedState.tabData[0].data`);
+    }
+  } else if (tab0Data && Array.isArray(tab0Data.grouped_items)) {
+    chosenContainer = tab0Data;
+    chosenPath = `${rootSource}.appProps.sharedState.tabData[0].data`;
+  } else {
+    return null;
+  }
+
+  const groups = chosenContainer.grouped_items;
+  const items = [];
+  const seenCartItemIds = new Set();
+  const candidatesDiag = [];
+
+  for (let gIdx = 0; gIdx < groups.length; gIdx += 1) {
+    const group = groups[gIdx];
+    const groupTitle =
+      typeof group?.title === 'string'
+        ? group.title
+        : typeof group?.header?.title === 'string'
+          ? group.header.title
+          : typeof group?.header?.title?.text === 'string'
+            ? group.header.title.text
+            : group?.id || `group_${gIdx}`;
+
+    const cards = Array.isArray(group?.polycards)
+      ? group.polycards
+      : Array.isArray(group?.items)
+        ? group.items
+        : [];
+    const listField = Array.isArray(group?.polycards) ? 'polycards' : 'items';
+
+    for (let pIdx = 0; pIdx < cards.length; pIdx += 1) {
+      const card = cards[pIdx];
+      const originPath = `${chosenPath}.grouped_items[${gIdx}].${listField}[${pIdx}]`;
+
+      const nonPurchaseReason = isNonPurchasePolycard(group, card);
+      if (nonPurchaseReason) {
+        if (candidatesDiag.length < MAX_DIAGNOSTIC_CANDIDATES) {
+          candidatesDiag.push({
+            originPath,
+            groupIndex: gIdx,
+            groupTitle: String(groupTitle).slice(0, 60),
+            polycardIndex: pIdx,
+            itemId: null,
+            variationId: '',
+            cartItemId: null,
+            quantity: null,
+            rowId: null,
+            decision: 'discarded_non_item',
+            reason: nonPurchaseReason,
+          });
+        }
+        continue;
+      }
+
+      const itemId = extractItemIdFromNode(card);
+      const variationId = extractVariationFromNode(card);
+      const cartItemId = extractCartRowId(card, itemId);
+      const quantity = extractQuantityValue(card);
+
+      if (!itemId) {
+        if (candidatesDiag.length < MAX_DIAGNOSTIC_CANDIDATES) {
+          candidatesDiag.push({
+            originPath,
+            groupIndex: gIdx,
+            groupTitle: String(groupTitle).slice(0, 60),
+            polycardIndex: pIdx,
+            itemId: null,
+            variationId,
+            cartItemId,
+            quantity,
+            rowId: null,
+            decision: 'discarded_no_item_id',
+            reason: 'missing_item_id',
+            polycardKeys: Object.keys(card).slice(0, 12),
+          });
+        }
+        continue;
+      }
+
+      if (quantity === null || quantity <= 0) {
+        if (candidatesDiag.length < MAX_DIAGNOSTIC_CANDIDATES) {
+          candidatesDiag.push({
+            originPath,
+            groupIndex: gIdx,
+            groupTitle: String(groupTitle).slice(0, 60),
+            polycardIndex: pIdx,
+            itemId,
+            variationId,
+            cartItemId,
+            quantity,
+            rowId: null,
+            decision: 'discarded_no_qty',
+            reason: 'missing_or_zero_quantity',
+            polycardKeys: Object.keys(card).slice(0, 12),
+          });
+        }
+        continue;
+      }
+
+      // Deduplicar SOLO si existe prueba fuerte de identidad de fila (mismo cartItemId no nulo)
+      if (cartItemId && seenCartItemIds.has(cartItemId)) {
+        if (candidatesDiag.length < MAX_DIAGNOSTIC_CANDIDATES) {
+          candidatesDiag.push({
+            originPath,
+            groupIndex: gIdx,
+            groupTitle: String(groupTitle).slice(0, 60),
+            polycardIndex: pIdx,
+            itemId,
+            variationId,
+            cartItemId,
+            quantity,
+            rowId: `row:${cartItemId}`,
+            decision: 'deduplicated_same_cart_item_id',
+            reason: 'duplicate_cart_item_id',
+          });
+        }
+        continue;
+      }
+      if (cartItemId) seenCartItemIds.add(cartItemId);
+
+      const { deleteAction, quantityAction, actionHints } = discoverActionsInNode(card);
+      const itemObj = {
+        itemId,
+        variationId,
+        cartItemId,
+        quantity,
+        groupIndex: gIdx,
+        groupTitle: String(groupTitle).slice(0, 60),
+        polycardIndex: pIdx,
+        originPath,
+        title: extractTitleFromNode(card),
+        deleteAction,
+        quantityAction,
+        actionHints,
+        polycardKeys: Object.keys(card).slice(0, 15),
+      };
+      itemObj.rowId = buildStableRowId(itemObj);
+
+      items.push(itemObj);
+
+      if (candidatesDiag.length < MAX_DIAGNOSTIC_CANDIDATES) {
+        candidatesDiag.push({
+          originPath,
+          groupIndex: gIdx,
+          groupTitle: itemObj.groupTitle,
+          polycardIndex: pIdx,
+          itemId,
+          variationId,
+          cartItemId,
+          quantity,
+          rowId: itemObj.rowId,
+          decision: 'accepted',
+          reason: 'active_polycard_row',
+          hasDeleteAction: Boolean(deleteAction),
+          hasQuantityAction: Boolean(quantityAction),
+          actionHints,
+        });
+      }
+    }
+  }
+
+  return {
+    parserMode: chosenPath.includes('cartList') ? 'structured_cartList' : 'structured_tabData0',
+    chosenPath,
+    skippedMirrorSources,
+    groupsCount: groups.length,
+    items,
+    candidatesDiag,
+  };
+}
+
 /**
  * Parsea la respuesta HTML o JSON del carrito de Mercado Libre (`/gz/cart` o `/gz/cart/v2`).
- * Extrae cada línea del carrito identificándola por (itemId, variationId, cartItemId, quantity)
- * y captura las acciones exactas de eliminación/actualización si vienen en el estado.
+ * Prioriza la estructura oficial `sharedState.cartList.grouped_items[].polycards[]`
+ * (sin duplicar con `tabData[0].data`) y expone instrumentación completa para diagnóstico.
  */
 export function parseMercadoLibreCartResponse(bodyText, finalUrl = '') {
   const result = {
@@ -159,6 +513,13 @@ export function parseMercadoLibreCartResponse(bodyText, finalUrl = '') {
     csrf: extractCsrfFromHtmlOrJson(bodyText),
     items: [],
     source: null,
+    diagnostics: {
+      parserMode: null,
+      chosenPath: null,
+      skippedMirrorSources: [],
+      groupsCount: 0,
+      candidates: [],
+    },
   };
 
   if (typeof bodyText !== 'string' || !bodyText.trim()) {
@@ -193,14 +554,35 @@ export function parseMercadoLibreCartResponse(bodyText, finalUrl = '') {
     }
   }
 
-  const dedup = new Map();
+  // 1. Prioridad absoluta: parser estructurado para cartList / tabData[0].data
+  for (const r of roots) {
+    const structured = parseStructuredCartFromRoot(r.data, r.source);
+    if (structured) {
+      result.ok = true;
+      result.source = r.source;
+      result.items = structured.items;
+      result.diagnostics = {
+        parserMode: structured.parserMode,
+        chosenPath: structured.chosenPath,
+        skippedMirrorSources: structured.skippedMirrorSources,
+        groupsCount: structured.groupsCount,
+        candidates: structured.candidatesDiag,
+      };
+      return result;
+    }
+  }
 
-  function collectFromObject(root) {
+  // 2. Fallback genérico (solo si la estructura cartList/tabData no existe en este bloque)
+  const collected = [];
+  const seenCartItemIds = new Set();
+  const candidatesDiag = [];
+
+  function collectGeneric(root, rootSource) {
     if (!root || typeof root !== 'object') return;
     const visited = new WeakSet();
     let nodes = 0;
 
-    function walk(node, depth, insideRecommendations) {
+    function walk(node, pathStr, depth, insideNonCart) {
       if (!node || typeof node !== 'object' || depth > 14 || nodes > 6000) return;
       if (visited.has(node)) return;
       visited.add(node);
@@ -209,70 +591,106 @@ export function parseMercadoLibreCartResponse(bodyText, finalUrl = '') {
       if (Array.isArray(node)) {
         const lim = Math.min(node.length, 150);
         for (let i = 0; i < lim; i += 1) {
-          walk(node[i], depth + 1, insideRecommendations);
+          // En tabData[], solo el índice 0 es el carrito activo; tabData[1+] suele ser Guardados
+          const skipTab = /(?:^|\.)tabData$/.test(pathStr) && i > 0;
+          walk(node[i], `${pathStr}[${i}]`, depth + 1, insideNonCart || skipTab);
         }
         return;
       }
 
-      if (!insideRecommendations) {
-        const itemId =
-          normalizeCartItemId(node.item_id) ||
-          normalizeCartItemId(node.itemId) ||
-          normalizeCartItemId(node.publication_id) ||
-          (node.quantity !== undefined ? normalizeCartItemId(node.id) : null);
-
+      if (!insideNonCart) {
+        const itemId = extractItemIdFromNode(node);
         const qty = itemId ? extractQuantityValue(node) : null;
         if (itemId && qty !== null && qty > 0) {
-          const variationId = normalizeCartVariation(
-            node.variation_id ?? node.variationId ?? node.variation?.id ?? ''
-          );
+          const variationId = extractVariationFromNode(node);
           const cartItemId = extractCartRowId(node, itemId);
-          const deleteAction = extractActionByKeywords(node, /(delete|remove|eliminar|trash|discard)/i);
-          const quantityAction = extractActionByKeywords(node, /(quantity|update_qty|change_qty|cantidad|stepper)/i);
-          const rowKey = cartItemId
-            ? `row:${cartItemId}`
-            : `iv:${itemId}|${variationId}|q:${qty}`;
 
-          const existing = dedup.get(rowKey);
-          if (!existing) {
-            dedup.set(rowKey, {
+          if (cartItemId && seenCartItemIds.has(cartItemId)) {
+            if (candidatesDiag.length < MAX_DIAGNOSTIC_CANDIDATES) {
+              candidatesDiag.push({
+                originPath: pathStr,
+                groupIndex: null,
+                polycardIndex: null,
+                itemId,
+                variationId,
+                cartItemId,
+                quantity: qty,
+                rowId: `row:${cartItemId}`,
+                decision: 'deduplicated_same_cart_item_id',
+                reason: 'duplicate_cart_item_id',
+              });
+            }
+            return; // No descender dentro de un nodo ya capturado
+          }
+
+          if (cartItemId) seenCartItemIds.add(cartItemId);
+          const { deleteAction, quantityAction, actionHints } = discoverActionsInNode(node);
+          const itemObj = {
+            itemId,
+            variationId,
+            cartItemId,
+            quantity: qty,
+            groupIndex: null,
+            groupTitle: null,
+            polycardIndex: null,
+            originPath: pathStr,
+            title: extractTitleFromNode(node),
+            deleteAction,
+            quantityAction,
+            actionHints,
+            polycardKeys: Object.keys(node).slice(0, 15),
+          };
+          itemObj.rowId = cartItemId ? `row:${cartItemId}` : `path:${pathStr}`;
+          collected.push(itemObj);
+
+          if (candidatesDiag.length < MAX_DIAGNOSTIC_CANDIDATES) {
+            candidatesDiag.push({
+              originPath: pathStr,
+              groupIndex: null,
+              polycardIndex: null,
               itemId,
               variationId,
               cartItemId,
               quantity: qty,
-              title: typeof node.title === 'string' ? node.title.slice(0, 100) : null,
-              deleteAction,
-              quantityAction,
+              rowId: itemObj.rowId,
+              decision: 'accepted',
+              reason: 'generic_cart_item_node',
+              hasDeleteAction: Boolean(deleteAction),
+              hasQuantityAction: Boolean(quantityAction),
+              actionHints,
             });
-          } else {
-            if (!existing.deleteAction && deleteAction) existing.deleteAction = deleteAction;
-            if (!existing.quantityAction && quantityAction) existing.quantityAction = quantityAction;
-            if (!existing.variationId && variationId) existing.variationId = variationId;
           }
+          // Importante: no seguir descendiendo dentro de un nodo de ítem ya capturado
+          // (evita crear filas duplicadas a partir de sub-objetos internos del mismo ítem)
+          return;
         }
       }
 
       for (const [k, v] of Object.entries(node)) {
         if (!v || typeof v !== 'object') continue;
-        // Nunca confundir carruseles de recomendaciones / guardados para después con ítems activos del carrito
-        const isNonCartSection =
-          insideRecommendations ||
-          /(recommend|carousel|saved_for_later|saved|wishlist|history|related|upsell|cross_sell|suggestions)/i.test(k);
-        walk(v, depth + 1, isNonCartSection);
+        const isNonCart = insideNonCart || NON_CART_SECTION_RE.test(k);
+        walk(v, pathStr ? `${pathStr}.${k}` : k, depth + 1, isNonCart);
       }
     }
 
-    walk(root, 0, false);
+    walk(root, rootSource, 0, false);
   }
 
   for (const r of roots) {
-    collectFromObject(r.data);
+    collectGeneric(r.data, r.source);
   }
 
   if (roots.length > 0) {
     result.ok = true;
     result.source = roots[0].source;
-    result.items = Array.from(dedup.values());
+    result.items = collected;
+    result.diagnostics = {
+      parserMode: 'generic_fallback',
+      chosenPath: roots[0].source,
+      skippedMirrorSources: [],
+      groupsCount: 0,
+      candidates: candidatesDiag,
+    };
     return result;
   }
 
@@ -281,6 +699,13 @@ export function parseMercadoLibreCartResponse(bodyText, finalUrl = '') {
     result.ok = true;
     result.source = 'html_empty_cart';
     result.items = [];
+    result.diagnostics = {
+      parserMode: 'html_empty_cart',
+      chosenPath: 'html',
+      skippedMirrorSources: [],
+      groupsCount: 0,
+      candidates: [],
+    };
     return result;
   }
 
@@ -288,20 +713,27 @@ export function parseMercadoLibreCartResponse(bodyText, finalUrl = '') {
   return result;
 }
 
+function getRowBaselineKey(row) {
+  if (row.cartItemId) return `row:${row.cartItemId}`;
+  if (row.rowId) return row.rowId;
+  return `var:${normalizeCartVariation(row.variationId)}`;
+}
+
 /**
  * Encuentra de forma segura la fila exacta del carrito correspondiente a una operación pendiente.
- * Prioriza seguridad: si hay ambigüedad (múltiples filas indistinguibles), NO devuelve ninguna fila.
+ * Prioriza identificadores de fila estables y la combinación (itemId + variationId).
+ * Si hay ambigüedad real, NO devuelve ninguna fila y explica el motivo en `matchTrace`.
  */
 export function matchCartRowSafely(cartItems, op) {
   const targetItemId = normalizeCartItemId(op.itemId);
   const targetVar = normalizeCartVariation(op.variationId);
   if (!targetItemId) {
-    return { status: 'invalid_target', row: null };
+    return { status: 'invalid_target', row: null, matchTrace: { reason: 'invalid_item_id' } };
   }
 
   const sameItemRows = cartItems.filter((it) => normalizeCartItemId(it.itemId) === targetItemId);
   if (sameItemRows.length === 0) {
-    return { status: 'not_in_cart', row: null };
+    return { status: 'not_in_cart', row: null, matchTrace: { reason: 'no_rows_for_item_id' } };
   }
 
   // 1. Coincidencia exacta por (itemId + variationId) cuando variationId está especificado
@@ -310,46 +742,83 @@ export function matchCartRowSafely(cartItems, op) {
       (it) => normalizeCartVariation(it.variationId) === targetVar
     );
     if (exactVarRows.length === 0) {
-      return { status: 'not_in_cart', row: null };
+      return {
+        status: 'not_in_cart',
+        row: null,
+        matchTrace: { reason: 'variation_not_in_cart', sameItemCount: sameItemRows.length },
+      };
     }
     if (exactVarRows.length === 1) {
-      return { status: 'matched', row: exactVarRows[0] };
+      return {
+        status: 'matched',
+        row: exactVarRows[0],
+        matchTrace: { reason: 'unique_item_and_variation', rowId: exactVarRows[0].rowId },
+      };
     }
-    // Múltiples filas con la misma variante: desambiguar usando baselineByRow si existe
     return disambiguateByRowBaseline(exactVarRows, op.baselineByRow);
   }
 
-  // 2. Sin variationId especificado: primero buscar fila sin variante
-  const noVarRows = sameItemRows.filter((it) => !normalizeCartVariation(it.variationId));
-  if (noVarRows.length === 1 && sameItemRows.length === 1) {
-    return { status: 'matched', row: noVarRows[0] };
-  }
-
-  // 3. Si hay una sola fila para ese itemId en todo el carrito, es inequívoca
+  // 2. Si hay una sola fila para ese itemId en todo el carrito, es inequívoca
   if (sameItemRows.length === 1) {
-    return { status: 'matched', row: sameItemRows[0] };
+    return {
+      status: 'matched',
+      row: sameItemRows[0],
+      matchTrace: { reason: 'unique_item_row', rowId: sameItemRows[0].rowId },
+    };
   }
 
-  // 4. Múltiples filas del mismo itemId: desambiguar estrictamente comparando contra baselineByRow
+  // 3. Múltiples filas del mismo itemId: desambiguar estrictamente comparando contra baselineByRow
   return disambiguateByRowBaseline(sameItemRows, op.baselineByRow);
 }
 
 function disambiguateByRowBaseline(rows, baselineByRow) {
   if (!baselineByRow || typeof baselineByRow !== 'object') {
-    return { status: 'ambiguous', row: null };
+    return {
+      status: 'ambiguous',
+      row: null,
+      matchTrace: {
+        reason: 'multiple_rows_without_baseline',
+        candidateRowIds: rows.map((r) => r.rowId || getRowBaselineKey(r)),
+      },
+    };
   }
+
   const increased = rows.filter((r) => {
-    const rk = r.cartItemId ? `row:${r.cartItemId}` : `var:${normalizeCartVariation(r.variationId)}`;
+    const rk = getRowBaselineKey(r);
     const prevQty = Number(baselineByRow[rk] || 0);
     return r.quantity > prevQty;
   });
+
   if (increased.length === 1) {
-    return { status: 'matched', row: increased[0] };
+    return {
+      status: 'matched',
+      row: increased[0],
+      matchTrace: {
+        reason: 'unique_increased_row_vs_baseline',
+        rowId: increased[0].rowId || getRowBaselineKey(increased[0]),
+      },
+    };
   }
+
   if (increased.length === 0) {
-    return { status: 'already_at_baseline', row: null };
+    return {
+      status: 'already_at_baseline',
+      row: null,
+      matchTrace: {
+        reason: 'no_row_increased_vs_baseline',
+        candidateRowIds: rows.map((r) => r.rowId || getRowBaselineKey(r)),
+      },
+    };
   }
-  return { status: 'ambiguous', row: null };
+
+  return {
+    status: 'ambiguous',
+    row: null,
+    matchTrace: {
+      reason: 'multiple_rows_increased_vs_baseline',
+      increasedRowIds: increased.map((r) => r.rowId || getRowBaselineKey(r)),
+    },
+  };
 }
 
 function buildBaselineForItem(cartItems, itemId, variationId) {
@@ -359,7 +828,7 @@ function buildBaselineForItem(cartItems, itemId, variationId) {
 
   const baselineByRow = {};
   for (const r of sameItemRows) {
-    const rk = r.cartItemId ? `row:${r.cartItemId}` : `var:${normalizeCartVariation(r.variationId)}`;
+    const rk = getRowBaselineKey(r);
     baselineByRow[rk] = (baselineByRow[rk] || 0) + r.quantity;
   }
 
@@ -393,6 +862,7 @@ export function createCartGuard({
   const itemLockChains = new Map();
   const activeOpIds = new Set();
   let lastCleanupSummary = null;
+  let lastSnapshotDiagnostics = null;
 
   function withCartLock(fn) {
     const run = cartLockChain.then(fn, fn);
@@ -435,11 +905,8 @@ export function createCartGuard({
   async function writePendingOps(list) {
     if (!storage) return;
     try {
-      const now = Date.now();
-      const pruned = list.filter(
-        (op) => op.status !== 'needs_manual_review' || now - (op.updatedAt || op.createdAt || now) < STALE_MANUAL_REVIEW_MS
-      );
-      await storage.set({ [PENDING_CLEANUP_STORAGE_KEY]: pruned });
+      // Nunca descartar silenciosamente operaciones en needs_manual_review
+      await storage.set({ [PENDING_CLEANUP_STORAGE_KEY]: list });
     } catch {
       // ignorar fallo de storage
     }
@@ -485,6 +952,12 @@ export function createCartGuard({
           setCsrf(parsed.csrf);
         }
         if (parsed.ok) {
+          lastSnapshotDiagnostics = {
+            capturedAt: new Date().toISOString(),
+            url: sanitizeUrlForDiagnostics(res.url || url),
+            itemCount: parsed.items.length,
+            ...parsed.diagnostics,
+          };
           return parsed;
         }
         lastBlocked = parsed.blockedReason || lastBlocked;
@@ -492,106 +965,75 @@ export function createCartGuard({
         lastBlocked = err?.name === 'AbortError' ? 'cart_timeout' : String(err?.message || err);
       }
     }
-    return { ok: false, blockedReason: lastBlocked, csrf: getCsrf(), items: [] };
+    return { ok: false, blockedReason: lastBlocked, csrf: getCsrf(), items: [], diagnostics: null };
   }
 
-  function buildRemoveCandidates(row, csrf) {
-    const candidates = [];
-    if (row.deleteAction) {
-      candidates.push(row.deleteAction);
+  /**
+   * Ejecuta ÚNICAMENTE una acción real descubierta en el estado del carrito de Mercado Libre.
+   * Nunca inventa endpoints ni prueba métodos destructivos indiscriminadamente.
+   */
+  async function executeDiscoveredAction(actionDesc, targetQty, csrf) {
+    if (!actionDesc || !actionDesc.url) {
+      return { ok: false, status: null, error: 'action_not_discovered', permanent: true };
     }
-    const idToken = encodeURIComponent(row.cartItemId || row.itemId);
-    const csrfQuery = csrf ? `?_csrf=${encodeURIComponent(csrf)}` : '';
-    const varQuery = row.variationId
-      ? `${csrfQuery ? '&' : '?'}variation_id=${encodeURIComponent(row.variationId)}`
-      : '';
-    candidates.push(
-      {
-        url: `https://www.mercadolibre.com.ar/gz/cart/v2/items/${idToken}${csrfQuery}${varQuery}`,
-        method: 'DELETE',
-        body: null,
-      },
-      {
-        url: `https://www.mercadolibre.com.ar/gz/cart/v2/items/${idToken}/delete${csrfQuery}`,
-        method: 'POST',
-        body: {
-          item_id: row.itemId,
-          ...(row.variationId ? { variation_id: row.variationId } : {}),
-          ...(row.cartItemId ? { element_id: row.cartItemId } : {}),
-        },
-      }
-    );
-    return candidates;
-  }
 
-  function buildQuantityCandidates(row, targetQty, csrf) {
-    const candidates = [];
-    if (row.quantityAction) {
-      candidates.push({
-        ...row.quantityAction,
-        body: {
-          ...(row.quantityAction.body || {}),
-          quantity: targetQty,
-        },
-      });
-    }
-    const idToken = encodeURIComponent(row.cartItemId || row.itemId);
-    const csrfQuery = csrf ? `?_csrf=${encodeURIComponent(csrf)}` : '';
-    candidates.push(
-      {
-        url: `https://www.mercadolibre.com.ar/gz/cart/v2/items/${idToken}${csrfQuery}`,
-        method: 'PUT',
-        body: {
-          item_id: row.itemId,
-          ...(row.variationId ? { variation_id: row.variationId } : {}),
-          quantity: targetQty,
-        },
-      },
-      {
-        url: `https://www.mercadolibre.com.ar/gz/cart/v2/items/${idToken}/quantity${csrfQuery}`,
-        method: 'POST',
-        body: {
-          item_id: row.itemId,
-          ...(row.variationId ? { variation_id: row.variationId } : {}),
-          quantity: targetQty,
-        },
+    try {
+      let reqUrl = actionDesc.url;
+      if (csrf && !/[?&]_csrf=/.test(reqUrl)) {
+        reqUrl += `${reqUrl.includes('?') ? '&' : '?'}_csrf=${encodeURIComponent(csrf)}`;
       }
-    );
-    return candidates;
-  }
+      const method = (actionDesc.method || 'POST').toUpperCase();
+      const headers = {
+        Accept: 'application/json, text/plain, */*',
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      const opts = {
+        method,
+        credentials: 'include',
+        redirect: 'follow',
+        headers,
+      };
 
-  async function executeCartMutation(candidates, csrf) {
-    let lastError = 'no_mutation_candidates';
-    for (const cand of candidates) {
-      try {
-        let reqUrl = cand.url;
-        if (csrf && !/[?&]_csrf=/.test(reqUrl)) {
-          reqUrl += `${reqUrl.includes('?') ? '&' : '?'}_csrf=${encodeURIComponent(csrf)}`;
-        }
-        const headers = {
-          Accept: 'application/json, text/plain, */*',
-          'X-Requested-With': 'XMLHttpRequest',
-        };
-        const opts = {
-          method: cand.method || 'POST',
-          credentials: 'include',
-          redirect: 'follow',
-          headers,
-        };
-        if (cand.body && opts.method !== 'GET' && opts.method !== 'DELETE') {
-          headers['Content-Type'] = 'application/json;charset=UTF-8';
-          opts.body = JSON.stringify(cand.body);
-        }
-        const res = await fetchFn(reqUrl, opts);
-        if (res && res.ok) {
-          return { ok: true, status: res.status, endpoint: sanitizeUrlForDiagnostics(reqUrl) };
-        }
-        lastError = `http_${res?.status || 'err'}`;
-      } catch (err) {
-        lastError = err?.name === 'AbortError' ? 'timeout' : String(err?.message || err);
+      const payload =
+        targetQty > 0
+          ? { ...(actionDesc.body || {}), quantity: targetQty }
+          : actionDesc.body
+            ? { ...actionDesc.body }
+            : null;
+
+      if (payload && method !== 'GET' && method !== 'DELETE') {
+        headers['Content-Type'] = 'application/json;charset=UTF-8';
+        opts.body = JSON.stringify(payload);
       }
+
+      const res = await fetchFn(reqUrl, opts);
+      const endpoint = sanitizeUrlForDiagnostics(reqUrl);
+
+      if (res && res.ok) {
+        return { ok: true, status: res.status, method, endpoint };
+      }
+
+      const status = res?.status || 'err';
+      const allowHeader = res?.headers?.get ? res.headers.get('allow') : null;
+      // HTTP 405 (Method Not Allowed) es permanente para ese método: no reintentar a ciegas
+      const permanent = status === 405 || status === 404 || status === 400;
+      return {
+        ok: false,
+        status,
+        method,
+        endpoint,
+        allowHeader,
+        error: `http_${status}`,
+        permanent,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: null,
+        error: err?.name === 'AbortError' ? 'timeout' : String(err?.message || err),
+        permanent: false,
+      };
     }
-    return { ok: false, error: lastError };
   }
 
   /**
@@ -610,14 +1052,13 @@ export function createCartGuard({
       const opId = `op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
       if (!snap.ok) {
-        // No pudimos leer el carrito antes de iniciar: registrar sin baseline confiable
-        // (nunca haremos eliminación destructiva sin baseline verificado)
         const op = {
           opId,
           itemId: normId,
           variationId: normVar,
           key: buildCartIdentityKey(normId, normVar),
           baselineKnown: false,
+          baselineSource: null,
           baselineQty: null,
           baselineByRow: null,
           addedQty,
@@ -637,6 +1078,7 @@ export function createCartGuard({
         variationId: normVar,
         key: buildCartIdentityKey(normId, normVar),
         baselineKnown: true,
+        baselineSource: snap.diagnostics?.parserMode || 'unknown',
         baselineQty,
         baselineByRow,
         addedQty,
@@ -653,15 +1095,14 @@ export function createCartGuard({
   }
 
   /**
-   * Ejecuta limpieza segura para una operación registrada (usado tanto al terminar una verificación
-   * como en recuperación tras crash/cierre de pestaña).
+   * Ejecuta limpieza segura para una operación registrada.
+   * Nunca ejecuta eliminaciones retrospectivas sin baseline verificable ni ante ambigüedad.
    */
   async function cleanupOperation(op, { scheduleRetry = true } = {}) {
     if (!op) {
       return { status: 'not_needed', error: null };
     }
 
-    // Seguridad ante todo: nunca borrar si no tenemos baseline verificado
     if (!op.baselineKnown || typeof op.baselineQty !== 'number') {
       activeOpIds.delete(op.opId);
       const res = {
@@ -702,6 +1143,7 @@ export function createCartGuard({
           status: 'skipped_not_in_cart',
           baselineQty: op.baselineQty,
           targetQty: op.baselineQty,
+          matchTrace: match.matchTrace,
           error: null,
         };
       }
@@ -712,30 +1154,30 @@ export function createCartGuard({
           status: 'already_at_baseline',
           baselineQty: op.baselineQty,
           targetQty: op.baselineQty,
+          matchTrace: match.matchTrace,
           error: null,
         };
       }
 
       if (match.status === 'ambiguous' || !match.row) {
-        // Priorizar seguridad: NO realizar eliminación potencialmente destructiva
         const updated = await upsertPendingOp({
           ...op,
           status: 'needs_manual_review',
           lastError: 'ambiguous_cart_match',
+          matchTrace: match.matchTrace,
         });
         return {
           status: 'ambiguous_skipped',
           baselineQty: op.baselineQty,
           targetQty: null,
+          matchTrace: match.matchTrace,
           error: 'ambiguous_cart_match',
           updatedOp: updated,
         };
       }
 
       const row = match.row;
-      const rowKey = row.cartItemId
-        ? `row:${row.cartItemId}`
-        : `var:${normalizeCartVariation(row.variationId)}`;
+      const rowKey = getRowBaselineKey(row);
       const rowBaseline =
         op.baselineByRow && typeof op.baselineByRow[rowKey] === 'number'
           ? op.baselineByRow[rowKey]
@@ -748,35 +1190,42 @@ export function createCartGuard({
           status: 'already_at_baseline',
           baselineQty: rowBaseline,
           targetQty: row.quantity,
+          matchTrace: match.matchTrace,
           error: null,
         };
       }
 
-      // Eliminar EXCLUSIVAMENTE las unidades agregadas por la extensión (nunca unidades del usuario)
+      // Eliminar EXCLUSIVAMENTE las unidades agregadas por la extensión
       const unitsToRemove = Math.min(delta, op.addedQty || 1);
       const targetQty = Math.max(rowBaseline, row.quantity - unitsToRemove);
       const csrf = snap.csrf || getCsrf();
 
-      const candidates =
-        targetQty === 0
-          ? buildRemoveCandidates(row, csrf)
-          : buildQuantityCandidates(row, targetQty, csrf);
+      const chosenAction = targetQty === 0 ? row.deleteAction : row.quantityAction;
+      const mut = await executeDiscoveredAction(chosenAction, targetQty, csrf);
 
-      const mut = await executeCartMutation(candidates, csrf);
       if (!mut.ok) {
         const attempts = (op.attempts || 0) + 1;
-        const nextStatus = attempts >= MAX_CLEANUP_ATTEMPTS ? 'needs_manual_review' : 'cleanup_pending';
+        const nextStatus =
+          mut.permanent || attempts >= MAX_CLEANUP_ATTEMPTS ? 'needs_manual_review' : 'cleanup_pending';
         const updated = await upsertPendingOp({
           ...op,
           attempts,
           status: nextStatus,
           lastError: mut.error || 'cart_mutation_failed',
+          mutationDebug: {
+            method: mut.method || null,
+            endpoint: mut.endpoint || null,
+            allowHeader: mut.allowHeader || null,
+            actionHints: row.actionHints || [],
+            polycardKeys: row.polycardKeys || [],
+          },
         });
         return {
           status: nextStatus === 'needs_manual_review' ? 'needs_manual_review' : 'failed_retry_scheduled',
           baselineQty: rowBaseline,
           targetQty,
           error: updated.lastError,
+          mutationDebug: updated.mutationDebug,
           updatedOp: updated,
         };
       }
@@ -812,6 +1261,8 @@ export function createCartGuard({
         targetQty,
         removedUnits: unitsToRemove,
         endpoint: mut.endpoint,
+        method: mut.method,
+        matchTrace: match.matchTrace,
         error: null,
       };
     });
@@ -824,10 +1275,11 @@ export function createCartGuard({
       baselineQty: outcome.baselineQty,
       targetQty: outcome.targetQty,
       error: outcome.error,
+      matchTrace: outcome.matchTrace || null,
+      mutationDebug: outcome.mutationDebug || null,
       at: new Date().toISOString(),
     };
 
-    // Programar reintento seguro en segundo plano si falló transitoriamente
     if (scheduleRetry && outcome.status === 'failed_retry_scheduled' && outcome.updatedOp && retryDelayMs > 0) {
       const delay = retryDelayMs * (outcome.updatedOp.attempts || 1);
       setTimeout(() => {
@@ -846,17 +1298,66 @@ export function createCartGuard({
 
   /**
    * Recupera operaciones pendientes tras cierre de pestaña o reinicio del Service Worker.
-   * Nunca toca ítems que no estén explícitamente registrados en PENDING_CLEANUP_STORAGE_KEY.
+   * - Operaciones `in_progress` / `cleanup_pending` con baseline verificable -> limpieza segura.
+   * - Operaciones históricas `needs_manual_review` -> NUNCA ejecuta borrados retrospectivos;
+   *   solo reconcilia en modo solo-lectura si el ítem ya no existe en el carrito.
    */
   async function recoverPendingCleanups() {
     const pending = await readPendingOps();
     const results = [];
+
+    const manualReviewOps = pending.filter((op) => op.status === 'needs_manual_review' && !activeOpIds.has(op.opId));
+    if (manualReviewOps.length > 0) {
+      const snap = await withCartLock(() => fetchCartSnapshot());
+      if (snap.ok) {
+        for (const op of manualReviewOps) {
+          const match = matchCartRowSafely(snap.items, op);
+          if (match.status === 'not_in_cart') {
+            // El usuario ya eliminó el ítem del carrito: resolver sin ejecutar ninguna mutación
+            await removePendingOp(op.opId);
+            results.push({
+              opId: op.opId,
+              itemId: op.itemId,
+              variationId: op.variationId,
+              status: 'reconciled_already_absent',
+              error: null,
+            });
+          } else {
+            // Conservar en needs_manual_review sin realizar borrado retrospectivo inseguro
+            results.push({
+              opId: op.opId,
+              itemId: op.itemId,
+              variationId: op.variationId,
+              status: 'preserved_manual_review',
+              error: op.lastError || null,
+            });
+          }
+        }
+      }
+    }
+
     for (const op of pending) {
       if (activeOpIds.has(op.opId)) continue;
       if (op.status !== 'in_progress' && op.status !== 'cleanup_pending') continue;
+      if (!op.baselineKnown || typeof op.baselineQty !== 'number') {
+        await upsertPendingOp({
+          ...op,
+          status: 'needs_manual_review',
+          lastError: 'unverifiable_baseline_on_recovery',
+        });
+        results.push({
+          opId: op.opId,
+          itemId: op.itemId,
+          variationId: op.variationId,
+          status: 'needs_manual_review',
+          error: 'unverifiable_baseline_on_recovery',
+        });
+        continue;
+      }
       const res = await cleanupOperation(op, { scheduleRetry: false });
       results.push({ opId: op.opId, itemId: op.itemId, variationId: op.variationId, ...res });
     }
+
     return results;
   }
 
@@ -870,11 +1371,15 @@ export function createCartGuard({
         itemId: x.itemId,
         variationId: x.variationId,
         baselineQty: x.baselineQty,
+        baselineSource: x.baselineSource || null,
         status: x.status,
         attempts: x.attempts,
         lastError: x.lastError,
+        matchTrace: x.matchTrace || null,
+        mutationDebug: x.mutationDebug || null,
       })),
       lastCleanup: lastCleanupSummary,
+      lastSnapshotDiagnostics,
     };
   }
 
