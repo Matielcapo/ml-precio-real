@@ -1,11 +1,16 @@
 /**
- * Content Script (ISOLATED world) — ML Precio Real (Compra Internacional)
+ * Content Script (ISOLATED world) — ML Precio Real (Compra Internacional) v1.5.0
  *
- * - Detecta publicaciones de Compra Internacional en Mercado Libre Argentina (PDP y listados).
- * - Extrae estado embebido (Nivel 1 vía pageBridge + DOM) y solicita cálculo real al Service Worker.
- * - Reemplaza el precio principal in-place manteniendo la tipografía nativa de Andes UI.
- * - Agrega indicador sutil de carga y, al resolver, ícono discreto (i) con tooltip de desglose.
- * - Usa MutationObserver para recalcular automáticamente al cambiar color/talle sin duplicar íconos.
+ * - Detecta exclusivamente publicaciones genuinas de Compra Internacional (PDP, listados, búsquedas y carruseles).
+ * - Nunca se activa en productos locales FULL sin origen internacional.
+ * - En PDP: consulta automáticamente el precio final exacto.
+ * - En listados, búsquedas y carruseles:
+ *   * IntersectionObserver detecta tarjetas CBT visibles en el viewport.
+ *   * Si ya está en mlpr_price_cache -> muestra el precio exacto al instante (0 delay, 0 requests).
+ *   * Si no está en caché -> encola automáticamente; si la tarjeta sale del viewport antes de su turno,
+ *     se remueve de la cola para no desperdiciar requests.
+ * - Corte de seguridad (circuit breaker): ante HTTP 429, 403 o CAPTCHA/verificación, pausa inmediatamente
+ *   la cola automática en la pestaña y muestra un aviso discreto.
  */
 (() => {
   if (window.__MLPR_CONTENT_LOADED__) return;
@@ -15,7 +20,6 @@
 
   const DEFAULT_SETTINGS = {
     enabled: true,
-    enableListings: true,
     debugMode: false,
   };
 
@@ -26,9 +30,18 @@
   let lastPageDiagnostic = null;
   let pdpSyncTimer = null;
   let listingSyncTimer = null;
-  let listingIntersectionObserver = null;
 
-  // Mapa para asociar cada botón (i) con su resultado para el tooltip flotante
+  // Estado de cola automática por viewport + freno de emergencia / circuit breaker por pestaña
+  const CLIENT_CONCURRENCY = 8;
+  let listingObserver = null;
+  const visibleCards = new Set();
+  const pendingQueue = [];
+  const inFlightCards = new WeakSet();
+  let activeWorkerCount = 0;
+  let tabCircuitBreakerTripped = false;
+  let circuitBannerEl = null;
+
+  // Asociar cada botón (i) / (!) con su contenido de tooltip
   const buttonDataMap = new WeakMap();
 
   // Estado del tooltip flotante único en document.body
@@ -172,6 +185,57 @@
   }
 
   // ==========================================================================
+  // Aviso discreto de corte de seguridad (Circuit Breaker)
+  // ==========================================================================
+
+  function tripCircuitBreaker(message) {
+    tabCircuitBreakerTripped = true;
+    pendingQueue.length = 0;
+
+    isMutatingOwnDom = true;
+    try {
+      if (!circuitBannerEl || !document.body.contains(circuitBannerEl)) {
+        circuitBannerEl = document.createElement('div');
+        circuitBannerEl.id = 'mlpr-circuit-banner';
+        circuitBannerEl.setAttribute('role', 'status');
+        circuitBannerEl.setAttribute('data-mlpr-own', '1');
+        document.body.appendChild(circuitBannerEl);
+      }
+
+      circuitBannerEl.innerHTML = `
+        <span class="mlpr-cb-dot" aria-hidden="true">!</span>
+        <span class="mlpr-cb-text">${escapeHtml(
+          message || 'Consultas automáticas pausadas por límite o verificación de Mercado Libre.'
+        )}</span>
+        <button type="button" class="mlpr-cb-close" aria-label="Cerrar aviso">×</button>
+      `;
+
+      const closeBtn = circuitBannerEl.querySelector('.mlpr-cb-close');
+      if (closeBtn) {
+        closeBtn.addEventListener('click', () => {
+          if (circuitBannerEl) circuitBannerEl.remove();
+          circuitBannerEl = null;
+        });
+      }
+    } finally {
+      isMutatingOwnDom = false;
+    }
+  }
+
+  function clearCircuitBreakerUi() {
+    tabCircuitBreakerTripped = false;
+    if (circuitBannerEl) {
+      isMutatingOwnDom = true;
+      try {
+        circuitBannerEl.remove();
+      } finally {
+        isMutatingOwnDom = false;
+      }
+      circuitBannerEl = null;
+    }
+  }
+
+  // ==========================================================================
   // Tooltip flotante único (montado en document.body para no recortarse)
   // ==========================================================================
 
@@ -201,16 +265,25 @@
     return tooltipEl;
   }
 
-  function buildTooltipHtml(result) {
+  function buildTooltipHtml(data) {
+    if (data?.kind === 'warning') {
+      return `
+        <div class="mlpr-tt-header">
+          <p class="mlpr-tt-title">${escapeHtml(data.title || 'Precio exacto no disponible')}</p>
+          <span class="mlpr-tt-badge mlpr-tt-badge--warn">Aviso</span>
+        </div>
+        <p class="mlpr-tt-msg">${escapeHtml(data.message || '')}</p>
+      `;
+    }
+
+    const result = data;
     const currency = result.currency || 'ARS';
 
     let shippingDisplay = formatMoneyDisplay(result.shippingCost || 0, currency);
     let shippingRowClass = 'mlpr-tt-row';
-    if (result.shippingCost === 0 && result.shippingKnown) {
+    if (result.shippingCost === 0 && (result.shippingKnown || result.freeShipping)) {
       shippingDisplay = 'Gratis';
       shippingRowClass = 'mlpr-tt-row mlpr-tt-row--free';
-    } else if (result.shippingCost === 0 && !result.shippingKnown) {
-      shippingDisplay = 'A confirmar';
     }
 
     return `
@@ -245,17 +318,15 @@
     const rect = anchorBtn.getBoundingClientRect();
     const margin = 10;
 
-    // Medir dimensiones
     tt.style.left = '0px';
     tt.style.top = '0px';
     const ttRect = tt.getBoundingClientRect();
     const ttWidth = ttRect.width || 280;
-    const ttHeight = ttRect.height || 170;
+    const ttHeight = ttRect.height || 160;
 
     let left = rect.left + rect.width / 2 - ttWidth / 2;
     left = Math.max(margin, Math.min(left, window.innerWidth - ttWidth - margin));
 
-    // Preferir debajo; si no entra, abrir arriba
     let top = rect.bottom + 8;
     if (top + ttHeight > window.innerHeight - margin) {
       top = Math.max(margin, rect.top - ttHeight - 8);
@@ -265,7 +336,7 @@
     tt.style.top = `${Math.round(top)}px`;
   }
 
-  function showTooltip(anchorBtn, result, pinned = false) {
+  function showTooltip(anchorBtn, data, pinned = false) {
     if (tooltipHideTimer) {
       clearTimeout(tooltipHideTimer);
       tooltipHideTimer = null;
@@ -274,7 +345,7 @@
       activeTooltipBtn.setAttribute('aria-expanded', 'false');
     }
     const tt = ensureTooltipElement();
-    tt.innerHTML = buildTooltipHtml(result);
+    tt.innerHTML = buildTooltipHtml(data);
     activeTooltipBtn = anchorBtn;
     tooltipPinned = pinned;
     anchorBtn.setAttribute('aria-expanded', 'true');
@@ -305,12 +376,14 @@
     }, 160);
   }
 
-  // Fallback para tarjetas del catálogo donde Mercado Libre pone un enlace <a> estirado encima de la tarjeta
+  // Hit-testing en fase de captura para tarjetas de catálogo/carrusel con enlaces <a> estirados encima
   function findInfoBtnAtPoint(target, clientX, clientY) {
     if (!(target instanceof Element)) return null;
     const direct = target.closest('.mlpr-info-btn');
     if (direct) return direct;
-    const card = target.closest('.poly-card, .ui-search-layout__item, .andes-card');
+    const card = target.closest(
+      '.poly-card, .ui-search-layout__item, .andes-card, .andes-carousel-snapped__slide, .ui-recommendations-carousel__item'
+    );
     if (!card) return null;
     const btns = card.querySelectorAll('.mlpr-info-btn');
     for (const btn of btns) {
@@ -327,22 +400,23 @@
     return null;
   }
 
-  let overlayHoveredBtn = null;
+  let overlayHoveredInfoBtn = null;
+
   document.addEventListener(
     'mousemove',
     (e) => {
       const hitBtn = findInfoBtnAtPoint(e.target, e.clientX, e.clientY);
       if (hitBtn) {
-        if (overlayHoveredBtn !== hitBtn) {
-          if (overlayHoveredBtn) overlayHoveredBtn.classList.remove('mlpr-info-btn--hover');
-          overlayHoveredBtn = hitBtn;
+        if (overlayHoveredInfoBtn !== hitBtn) {
+          if (overlayHoveredInfoBtn) overlayHoveredInfoBtn.classList.remove('mlpr-info-btn--hover');
+          overlayHoveredInfoBtn = hitBtn;
           hitBtn.classList.add('mlpr-info-btn--hover');
           const data = buttonDataMap.get(hitBtn);
           if (data) showTooltip(hitBtn, data, tooltipPinned && activeTooltipBtn === hitBtn);
         }
-      } else if (overlayHoveredBtn) {
-        overlayHoveredBtn.classList.remove('mlpr-info-btn--hover');
-        overlayHoveredBtn = null;
+      } else if (overlayHoveredInfoBtn) {
+        overlayHoveredInfoBtn.classList.remove('mlpr-info-btn--hover');
+        overlayHoveredInfoBtn = null;
         if (!tooltipPinned && !(e.target instanceof Element && e.target.closest('#mlpr-floating-tooltip'))) {
           scheduleHideTooltip();
         }
@@ -351,7 +425,7 @@
     { passive: true }
   );
 
-  // Interceptar clic sobre (i) en fase de captura para evitar que el link estirado de la tarjeta navegue
+  // Interceptar clics sobre (i)/(!) en fase de captura para evitar navegar la tarjeta
   document.addEventListener(
     'click',
     (e) => {
@@ -369,6 +443,7 @@
           return;
         }
       }
+
       if (!activeTooltipBtn) return;
       const target = e.target;
       if (
@@ -432,15 +507,13 @@
   function removeDuplicateInlineHosts(priceEl) {
     const parent = priceEl?.parentElement;
     if (!parent) return;
-    const hosts = parent.querySelectorAll(':scope > .mlpr-inline-host');
-    hosts.forEach((h) => h.remove());
+    parent.querySelectorAll(':scope > .mlpr-inline-host').forEach((h) => h.remove());
   }
 
   function ensureInlineHost(priceEl, compact = false) {
     const parent = priceEl?.parentElement;
     if (!parent) return null;
 
-    // Eliminar posibles duplicados generados por re-renders de React
     const existingHosts = Array.from(parent.querySelectorAll(':scope > .mlpr-inline-host'));
     let host = existingHosts.shift() || null;
     existingHosts.forEach((extra) => extra.remove());
@@ -464,11 +537,43 @@
       priceEl.classList.add('mlpr-price-loading');
       const host = ensureInlineHost(priceEl, compact);
       if (host) {
-        host.innerHTML = '<span class="mlpr-spinner" title="Calculando impuestos de importación..." aria-label="Calculando impuestos de importación"></span>';
+        host.innerHTML =
+          '<span class="mlpr-spinner" title="Calculando precio exacto..." aria-label="Calculando precio exacto"></span>';
       }
     } finally {
       isMutatingOwnDom = false;
     }
+  }
+
+  function attachInfoButton(host, text, extraClass, ariaLabel, tooltipData) {
+    host.innerHTML = '';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `mlpr-info-btn ${extraClass}`.trim();
+    btn.textContent = text;
+    btn.setAttribute('aria-label', ariaLabel);
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('data-mlpr-own', '1');
+
+    buttonDataMap.set(btn, tooltipData);
+
+    btn.addEventListener('mouseenter', () => {
+      const data = buttonDataMap.get(btn);
+      if (data) showTooltip(btn, data, tooltipPinned && activeTooltipBtn === btn);
+    });
+    btn.addEventListener('mouseleave', () => {
+      if (!tooltipPinned) scheduleHideTooltip();
+    });
+    btn.addEventListener('focus', () => {
+      const data = buttonDataMap.get(btn);
+      if (data) showTooltip(btn, data, false);
+    });
+    btn.addEventListener('blur', () => {
+      if (!tooltipPinned) scheduleHideTooltip();
+    });
+
+    host.appendChild(btn);
+    return btn;
   }
 
   function applyRealPriceInPlace(priceEl, result, compact = false) {
@@ -506,48 +611,38 @@
 
       const host = ensureInlineHost(priceEl, compact);
       if (host) {
-        host.innerHTML = '';
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'mlpr-info-btn mlpr-info-btn--exact';
-        btn.textContent = 'i';
-        btn.setAttribute('aria-label', 'Precio final con impuestos y envío incluido. Ver desglose');
-        btn.setAttribute('aria-expanded', 'false');
-        btn.setAttribute('data-mlpr-own', '1');
+        attachInfoButton(
+          host,
+          'i',
+          'mlpr-info-btn--exact',
+          'Precio final exacto con impuestos y envío incluido. Ver desglose',
+          result
+        );
+      }
+    } finally {
+      isMutatingOwnDom = false;
+    }
+  }
 
-        buttonDataMap.set(btn, result);
-
-        btn.addEventListener('mouseenter', () => {
-          const data = buttonDataMap.get(btn);
-          if (data) showTooltip(btn, data, tooltipPinned && activeTooltipBtn === btn);
-        });
-
-        btn.addEventListener('mouseleave', () => {
-          if (!tooltipPinned) scheduleHideTooltip();
-        });
-
-        btn.addEventListener('focus', () => {
-          const data = buttonDataMap.get(btn);
-          if (data) showTooltip(btn, data, false);
-        });
-
-        btn.addEventListener('blur', () => {
-          if (!tooltipPinned) scheduleHideTooltip();
-        });
-
-        btn.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const data = buttonDataMap.get(btn);
-          if (!data) return;
-          if (activeTooltipBtn === btn && tooltipPinned) {
-            hideTooltip();
-          } else {
-            showTooltip(btn, data, true);
+  function showWarningIndicator(priceEl, message, compact = false) {
+    if (!priceEl) return;
+    restorePriceElement(priceEl);
+    isMutatingOwnDom = true;
+    try {
+      priceEl.dataset.mlprStatus = 'warn';
+      const host = ensureInlineHost(priceEl, compact);
+      if (host) {
+        attachInfoButton(
+          host,
+          '!',
+          'mlpr-warn-btn',
+          message || 'No se pudo calcular el precio exacto',
+          {
+            kind: 'warning',
+            title: 'Precio exacto no disponible',
+            message: message || 'No se pudo calcular el precio exacto para esta publicación.',
           }
-        });
-
-        host.appendChild(btn);
+        );
       }
     } finally {
       isMutatingOwnDom = false;
@@ -566,11 +661,9 @@
         if (fractionEl) fractionEl.textContent = priceEl.dataset.mlprOrigFraction;
       }
       const centsEl = priceEl.querySelector('.andes-money-amount__cents');
-      if (centsEl) {
-        if (priceEl.dataset.mlprOrigCents !== undefined) {
-          centsEl.textContent = priceEl.dataset.mlprOrigCents;
-          centsEl.style.display = priceEl.dataset.mlprOrigCents ? '' : '';
-        }
+      if (centsEl && priceEl.dataset.mlprOrigCents !== undefined) {
+        centsEl.textContent = priceEl.dataset.mlprOrigCents;
+        centsEl.style.display = '';
       }
       if (priceEl.dataset.mlprOrigAria !== undefined) {
         if (priceEl.dataset.mlprOrigAria) {
@@ -595,10 +688,19 @@
 
   function restoreAllModifiedPrices() {
     hideTooltip();
+    clearCircuitBreakerUi();
+    pendingQueue.length = 0;
+    visibleCards.clear();
+    if (listingObserver) {
+      listingObserver.disconnect();
+    }
     document.querySelectorAll('[data-mlpr-status], .mlpr-price-loading').forEach((el) => {
       restorePriceElement(el);
     });
     document.querySelectorAll('.mlpr-inline-host').forEach((el) => el.remove());
+    document.querySelectorAll('[data-mlpr-observed]').forEach((el) => {
+      delete el.dataset.mlprObserved;
+    });
     lastPdpContextKey = '';
     lastPdpResult = null;
   }
@@ -629,7 +731,6 @@
     for (const sel of selectors) {
       const candidates = document.querySelectorAll(sel);
       for (const el of candidates) {
-        // Descartar precios tachados, cuotas o carruseles
         if (el.closest('s, del, .ui-pdp-price__subtitles, .ui-recommendations-carousel, [class*="carousel"]')) {
           continue;
         }
@@ -644,11 +745,9 @@
   function extractZipCode(bridgeState) {
     if (bridgeState?.extracted?.zipCode) return bridgeState.extracted.zipCode;
 
-    // Desde cookie `cp` de Mercado Libre
     const cookieMatch = document.cookie.match(/(?:^|;\s*)cp=(\d{4,5})(?:;|$)/i);
     if (cookieMatch) return cookieMatch[1];
 
-    // Desde el header de ubicación de Mercado Libre
     const cpNode = document.querySelector('.nav-menu-cp-send, .nav-menu-link-cp, [data-js="cp"]');
     if (cpNode) {
       const textMatch = (cpNode.textContent || '').match(/\b(\d{4})\b/);
@@ -657,23 +756,48 @@
     return null;
   }
 
-  function extractIdsFromPage(bridgeState) {
+  function extractBuyNowFormFromDom() {
+    const form =
+      document.querySelector('form#buybox-form') ||
+      document.querySelector('form[action*="/gz/checkout/buy"]');
+    if (!form) return null;
+
+    const fields = {};
+    form.querySelectorAll('input[name]').forEach((inp) => {
+      const type = (inp.type || 'text').toLowerCase();
+      if (type === 'submit' || type === 'button' || type === 'image' || type === 'file') return;
+      if (inp.name) fields[inp.name] = inp.value || '';
+    });
+
+    return {
+      found: true,
+      action: form.action || null,
+      fields,
+    };
+  }
+
+  function extractIdsFromPage(bridgeState, buyNowForm) {
     let itemId = bridgeState?.extracted?.itemId || null;
     let productId = bridgeState?.extracted?.productId || null;
     let variationId = bridgeState?.extracted?.variationId || null;
 
-    // Inputs ocultos del formulario de compra (muy confiable cuando el usuario cambia variante)
+    if (buyNowForm?.fields?.item_id && /^MLA\d+$/i.test(buyNowForm.fields.item_id.trim())) {
+      itemId = buyNowForm.fields.item_id.trim().toUpperCase();
+    }
+    if (buyNowForm?.fields?.variation_id && buyNowForm.fields.variation_id.trim()) {
+      variationId = buyNowForm.fields.variation_id.trim();
+    }
+
     const itemInput = document.querySelector('input[name="item_id"], input[name="itemId"]');
-    if (itemInput?.value && /^MLA\d+$/i.test(itemInput.value.trim())) {
+    if (!itemId && itemInput?.value && /^MLA\d+$/i.test(itemInput.value.trim())) {
       itemId = itemInput.value.trim().toUpperCase();
     }
 
     const varInput = document.querySelector('input[name="variation_id"], input[name="variationId"]');
-    if (varInput?.value && varInput.value.trim()) {
+    if (!variationId && varInput?.value && varInput.value.trim()) {
       variationId = varInput.value.trim();
     }
 
-    // Query string y hash (ej. #...&wid=MLA2157240698)
     const params = new URLSearchParams(location.search);
     if (!variationId && params.get('variation')) {
       variationId = params.get('variation');
@@ -683,7 +807,6 @@
       if (widMatch) itemId = widMatch[1].toUpperCase();
     }
 
-    // URL path
     const catalogMatch = location.pathname.match(/\/p\/(MLA\d+)/i);
     if (catalogMatch) {
       productId = productId || catalogMatch[1].toUpperCase();
@@ -694,7 +817,6 @@
       itemId = itemId || `MLA${itemUrlMatch[2]}`.toUpperCase();
     }
 
-    // Fallback a JSON-LD
     if (!itemId) {
       const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
       for (const s of ldScripts) {
@@ -714,206 +836,61 @@
     return { itemId, productId, variationId };
   }
 
-  function collectScopedPdpDomSignals(expectedCurrency) {
+  /**
+   * Detección estricta de Compra Internacional en PDP (evita falsos positivos en productos locales FULL).
+   */
+  function collectScopedPdpDomSignals() {
     const reasons = [];
     let isCBT = false;
-    let importTax = null;
-    let importTaxCurrency = null;
-    let shippingCost = null;
-    let freeShipping = false;
-    const feeSnippets = [];
 
-    // Contenedores principales del PDP (excluyendo carruseles de otros productos)
-    const scopeSelectors = [
-      '.ui-pdp-container__row--main-actions',
-      '.ui-pdp-header',
-      '.ui-pdp-buybox',
-      '.ui-pdp-shipping',
-      '.ui-pdp-cbt',
-      '#buybox-form',
-      '.ui-pdp-container__col.col-2',
-    ];
-
-    const scopes = [];
-    for (const sel of scopeSelectors) {
-      document.querySelectorAll(sel).forEach((el) => {
-        if (!el.closest('.ui-recommendations-carousel, [class*="carousel"], footer, header')) {
-          scopes.push(el);
-        }
-      });
-    }
-
-    // Si no matcheó ninguno, usar el main contenedor sin carruseles
-    if (!scopes.length) {
-      const main = document.querySelector('main, #root-app');
-      if (main) scopes.push(main);
-    }
-
-    // Revisar clases explícitas CBT dentro del PDP
     const cbtClassNodes = document.querySelectorAll(
-      '.ui-pdp-cbt, [class*="cbt-"], [class*="_cbt"], [data-testid*="cbt"], .ui-pdp-international'
+      '.ui-pdp-cbt, [data-testid="cbt_summary"], [data-testid="cbt_taxes_summary"]'
     );
     for (const node of cbtClassNodes) {
-      if (!node.closest('.ui-recommendations-carousel, [class*="carousel"], header, footer')) {
+      if (node.closest('.ui-recommendations-carousel, [class*="carousel"], header, footer')) continue;
+      if (node.offsetParent === null) continue;
+      const txt = (node.innerText || '').trim();
+      if (txt.length > 0) {
         isCBT = true;
-        reasons.push(`dom_class:${(node.className || '').toString().slice(0, 40)}`);
+        reasons.push(
+          `dom_visible:${(node.className || node.getAttribute('data-testid') || 'cbt').toString().slice(0, 40)}`
+        );
         break;
       }
     }
 
-    const seenTexts = new Set();
-    for (const scope of scopes) {
-      // Clonar conceptualmente leyendo texto solo de nodos que no sean carrusel
-      const text = (scope.innerText || '').replace(/\s+/g, ' ').trim();
-      if (!text || seenTexts.has(text.slice(0, 120))) continue;
-      seenTexts.add(text.slice(0, 120));
-
-      if (/compra\s+internacional|enviado\s+desde\s+el\s+exterior/i.test(text)) {
-        isCBT = true;
-        reasons.push('dom_text:compra_internacional');
-      }
-
-      // Buscar impuestos de importación visibles en el DOM del PDP
-      const taxRegex =
-        /(?:impuestos?\s+de\s+importaci[oó]n|costos?\s+de\s+importaci[oó]n|dep[oó]sito\s+de\s+importaci[oó]n|gastos?\s+de\s+importaci[oó]n|import\s+fees?)[^$]{0,45}(US\$|U\$S|\$)\s*([\d.,]+)/i;
-      const taxMatch = text.match(taxRegex);
-      if (taxMatch) {
-        const parsed = parseMoney(taxMatch[2]);
-        if (parsed !== null && parsed > 0 && importTax === null) {
-          importTax = parsed;
-          importTaxCurrency = /us\$|u\$s/i.test(taxMatch[1]) ? 'USD' : expectedCurrency;
-          feeSnippets.push(taxMatch[0].slice(0, 100));
-        }
-      }
-
-      // Buscar envío gratis o con costo
-      if (/(env[ií]o\s+(internacional\s+)?gratis|llega\s+gratis)/i.test(text)) {
-        freeShipping = true;
-        if (shippingCost === null) shippingCost = 0;
-      } else {
-        const shipMatch = text.match(
-          /(?:env[ií]o\s+internacional|costo\s+de\s+env[ií]o|env[ií]o\s+por)[^$]{0,35}(US\$|U\$S|\$)\s*([\d.,]+)/i
-        );
-        if (shipMatch) {
-          const parsedShip = parseMoney(shipMatch[2]);
-          if (parsedShip !== null && parsedShip >= 0 && shippingCost === null) {
-            shippingCost = parsedShip;
-            feeSnippets.push(shipMatch[0].slice(0, 100));
+    if (!isCBT) {
+      const scopeSelectors = [
+        '.ui-pdp-container__row--main-actions',
+        '.ui-pdp-buybox',
+        '.ui-pdp-shipping',
+        '#buybox-form',
+      ];
+      for (const sel of scopeSelectors) {
+        const nodes = document.querySelectorAll(sel);
+        for (const el of nodes) {
+          if (el.closest('.ui-recommendations-carousel, [class*="carousel"], header, footer')) continue;
+          if (el.offsetParent === null) continue;
+          const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          if (/compra\s+internacional|enviado\s+desde\s+el\s+exterior/i.test(text)) {
+            isCBT = true;
+            reasons.push(`dom_buybox_text:${sel}`);
+            break;
           }
         }
+        if (isCBT) break;
       }
     }
 
-    return {
-      isCBT,
-      reasons: Array.from(new Set(reasons)),
-      importTax,
-      importTaxCurrency,
-      shippingCost,
-      freeShipping,
-      feeSnippets,
-    };
-  }
-
-  /**
-   * Extrae el formulario real del botón "Comprar ahora" en la ficha (sin tocar "Agregar al carrito").
-   * Esto permite al background simular la vista previa del checkout exactamente igual que un clic.
-   */
-  function extractBuyNowForm() {
-    const info = {
-      found: false,
-      action: null,
-      method: 'POST',
-      fields: {},
-      fieldNames: [],
-      buttonText: null,
-      formId: null,
-      formActionRaw: null,
-    };
-
-    const buttons = Array.from(
-      document.querySelectorAll(
-        'button, input[type="submit"], a.andes-button, [data-testid*="buy"]'
-      )
-    );
-
-    let buyBtn = null;
-    for (const b of buttons) {
-      if (b.closest('.ui-recommendations-carousel, [class*="carousel"], header, footer')) continue;
-      const txt = (b.textContent || b.value || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-      if (/^comprar\s+ahora$/i.test(txt) || /comprar\s+ahora/i.test(txt)) {
-        buyBtn = b;
-        info.buttonText = txt;
-        break;
-      }
-    }
-
-    const form =
-      buyBtn?.form ||
-      buyBtn?.closest?.('form') ||
-      document.querySelector('#buybox-form, form.ui-pdp-actions, form[action*="buyingflow"], form[action*="checkout"]');
-
-    if (!form && !buyBtn) return info;
-
-    if (form) {
-      info.formId = form.id || null;
-      const rawAction =
-        buyBtn?.getAttribute?.('formaction') ||
-        form.getAttribute('action') ||
-        '';
-      info.formActionRaw = rawAction || null;
-      if (rawAction) {
-        try {
-          info.action = new URL(rawAction, location.href).href;
-        } catch {
-          info.action = null;
-        }
-      }
-
-      const rawMethod =
-        buyBtn?.getAttribute?.('formmethod') ||
-        form.getAttribute('method') ||
-        'POST';
-      info.method = rawMethod.toUpperCase();
-
-      const inputs = form.querySelectorAll('input[name], select[name], textarea[name]');
-      for (const inp of inputs) {
-        if (inp.disabled) continue;
-        const type = (inp.type || '').toLowerCase();
-        if (type === 'submit' || type === 'button' || type === 'image' || type === 'file') continue;
-        if ((type === 'checkbox' || type === 'radio') && !inp.checked) continue;
-        const name = inp.name;
-        if (!name) continue;
-        info.fields[name] = inp.value ?? '';
-      }
-
-      // Si el propio botón "Comprar ahora" tiene name/value, incluirlo (nunca "Agregar al carrito")
-      if (buyBtn?.name) {
-        info.fields[buyBtn.name] = buyBtn.value ?? '';
-      }
-
-      // Forzar cantidad 1 si existe el campo quantity
-      if ('quantity' in info.fields && (!info.fields.quantity || Number(info.fields.quantity) < 1)) {
-        info.fields.quantity = '1';
-      }
-
-      info.fieldNames = Object.keys(info.fields);
-      info.found = Boolean(info.action);
-    } else if (buyBtn?.tagName === 'A' && buyBtn.href) {
-      info.action = buyBtn.href;
-      info.method = 'GET';
-      info.found = true;
-    }
-
-    return info;
+    return { isCBT, reasons: Array.from(new Set(reasons)) };
   }
 
   // ==========================================================================
-  // Flujo principal en Página de Producto (PDP)
+  // Flujo automático en Página de Producto (PDP)
   // ==========================================================================
 
   async function syncProductPage(forceBypassCache = false) {
-    if (!settings.enabled) return;
+    if (!settings.enabled || tabCircuitBreakerTripped) return;
 
     const priceMatch = findMainPdpPriceElement();
     if (!priceMatch) return;
@@ -923,9 +900,10 @@
     if (!currentRead) return;
 
     const bridgeState = await requestMainWorldState();
-    const ids = extractIdsFromPage(bridgeState);
+    const buyNowForm = extractBuyNowFormFromDom();
+    const ids = extractIdsFromPage(bridgeState, buyNowForm);
     const zipCode = extractZipCode(bridgeState);
-    const domSignals = collectScopedPdpDomSignals(currentRead.currency);
+    const domSignals = collectScopedPdpDomSignals();
 
     const isCBT = Boolean(bridgeState?.extracted?.isCBT || domSignals.isCBT);
     const cbtReasons = [
@@ -933,7 +911,6 @@
       ...domSignals.reasons,
     ];
 
-    // Guardar diagnóstico de página incluso si no es CBT (sirve para depurar falsos negativos)
     lastPageDiagnostic = {
       capturedAt: new Date().toISOString(),
       pageType: 'pdp',
@@ -942,13 +919,13 @@
       cbtReasons,
       ids,
       zipCode,
+      hasBuyNowForm: Boolean(buyNowForm?.found),
       priceSelector: priceMatch.selector,
-      detectedBasePrice: priceEl.dataset.mlprStatus === 'applied'
-        ? Number(priceEl.dataset.mlprBasePrice)
-        : currentRead.amount,
+      detectedBasePrice:
+        priceEl.dataset.mlprStatus === 'applied'
+          ? Number(priceEl.dataset.mlprBasePrice)
+          : currentRead.amount,
       currency: currentRead.currency,
-      domSignals,
-      bridgeState,
     };
 
     if (!isCBT) {
@@ -956,14 +933,12 @@
       return;
     }
 
-    // Determinar si React acaba de re-renderizar un precio nuevo o si ya está aplicado
     const contextKey = `${location.href}|${ids.itemId || ''}|${ids.variationId || ''}|${zipCode || ''}`;
     const alreadyApplied =
       priceEl.dataset.mlprStatus === 'applied' &&
       currentRead.fractionText === priceEl.dataset.mlprAppliedFraction;
 
     if (alreadyApplied && contextKey === lastPdpContextKey && !forceBypassCache) {
-      // Si React borró nuestro botón (i) pero dejó el texto del precio, lo restauramos sin red
       const hasHost = priceEl.nextElementSibling?.classList.contains('mlpr-inline-host');
       if (!hasHost && lastPdpResult) {
         applyRealPriceInPlace(priceEl, lastPdpResult, false);
@@ -971,7 +946,6 @@
       return;
     }
 
-    // Determinar precio base real (si aún no estaba aplicado o React cambió el número, el DOM trae el nuevo base)
     let basePrice;
     if (!alreadyApplied) {
       priceEl.dataset.mlprOrigFraction = currentRead.fractionText;
@@ -985,58 +959,7 @@
     }
 
     lastPdpContextKey = contextKey;
-
-    // Mostrar spinner sutil junto al precio mientras calcula el background
     setLoadingIndicator(priceEl, false);
-
-    // Combinar señales de Nivel 1 (estado embebido + DOM del PDP)
-    const l1Bridge = bridgeState?.extracted || {};
-    const level1 = {
-      importTax: l1Bridge.importTax !== null ? l1Bridge.importTax : domSignals.importTax,
-      importTaxCurrency:
-        l1Bridge.importTax !== null
-          ? l1Bridge.importTaxCurrency || currentRead.currency
-          : domSignals.importTaxCurrency || currentRead.currency,
-      importTaxSourcePath:
-        l1Bridge.importTax !== null
-          ? l1Bridge.importTaxSourcePath
-          : domSignals.importTax !== null
-            ? 'pdp_dom_text'
-            : null,
-      shippingCost:
-        l1Bridge.shippingCost !== null ? l1Bridge.shippingCost : domSignals.shippingCost,
-      shippingCurrency: l1Bridge.shippingCurrency || currentRead.currency,
-      freeShipping: Boolean(l1Bridge.freeShipping || domSignals.freeShipping),
-      exchangeRate: l1Bridge.exchangeRate || null,
-    };
-
-    const title =
-      document.querySelector('h1.ui-pdp-title')?.textContent?.trim() ||
-      document.title.replace(/\s*\|\s*MercadoLibre.*$/i, '').trim();
-    const breadcrumbs = Array.from(document.querySelectorAll('.andes-breadcrumb__link'))
-      .map((a) => a.textContent?.trim())
-      .filter(Boolean);
-    const productMeta = {
-      title,
-      breadcrumbs,
-      categoryId: bridgeState?.extracted?.categoryId || null,
-    };
-
-    const pdpStateSummary = bridgeState
-      ? {
-          hasState: bridgeState.hasState,
-          fromEarlyCapture: Boolean(bridgeState.fromEarlyCapture),
-          sourceNames: bridgeState.sourceNames,
-          windowKeyHints: bridgeState.windowKeyHints || [],
-          scriptTagHints: bridgeState.scriptTagHints || [],
-          topKeys: bridgeState.topKeys,
-          componentKeys: bridgeState.componentKeys,
-          componentSamples: bridgeState.componentSamples,
-          hints: bridgeState.extracted?.hints || [],
-        }
-      : null;
-
-    const buyNowForm = extractBuyNowForm();
 
     const response = await sendRuntimeMessage({
       type: 'CALCULATE_REAL_PRICE',
@@ -1050,50 +973,77 @@
         itemUrl: location.href,
         isListingCard: false,
         bypassCache: forceBypassCache,
-        productMeta,
-        level1,
         buyNowForm,
-        pdpStateSummary,
       },
     });
 
-    if (!settings.enabled) return;
-
-    if (!response?.ok || !response.data || response.data.accuracy !== 'exact') {
-      debugLog('Precio exacto no disponible para PDP:', response?.data?.blockedReason || response?.error);
-      restorePriceElement(priceEl);
+    if (!settings.enabled || !document.body.contains(priceEl) || lastPdpContextKey !== contextKey) {
       return;
     }
 
-    // Verificar que el elemento todavía esté montado y que no haya cambiado el contexto mientras esperábamos
-    if (!document.body.contains(priceEl) || lastPdpContextKey !== contextKey) {
+    if (!response?.ok || !response.data || !Number.isFinite(response.data.totalPrice)) {
+      debugLog('No se pudo calcular precio exacto en PDP:', response);
+      if (response?.circuitBreaker) {
+        tripCircuitBreaker(response.message);
+      }
+      if (response?.message && response.errorCode !== 'disabled') {
+        showWarningIndicator(priceEl, response.message, false);
+      } else {
+        restorePriceElement(priceEl);
+      }
       return;
     }
 
     lastPdpResult = response.data;
     applyRealPriceInPlace(priceEl, response.data, false);
-    debugLog('Precio real aplicado en PDP:', response.data);
   }
 
   // ==========================================================================
-  // Soporte opcional para Resultados de Búsqueda / Listados
+  // Listados, Búsquedas y Carruseles — Cola automática por viewport
   // ==========================================================================
 
+  /**
+   * Detecta exclusivamente tarjetas genuinas de Compra Internacional.
+   * Evita falsos positivos en productos locales FULL o títulos que contengan "Internacional".
+   */
   function isListingCardCBT(card) {
     if (!card) return false;
-    // Si el catálogo ya está filtrado explícitamente por Origen Internacional (10215069)
-    if (/SHIPPING(?:%2A|\*|_)ORIGIN(?:%3A|_|%3D)10215069/i.test(location.href)) {
+
+    const explicitBadge = card.querySelector(
+      '.poly-component__cbt, .ui-search-item__cbt, .ui-search-item__group__element--cbt, [data-testid="cbt-badge"], [data-testid*="cbt_badge"], svg[aria-label*="compra internacional" i], img[alt*="compra internacional" i]'
+    );
+    if (explicitBadge) return true;
+
+    const link = card.querySelector('a[href*="mercadolibre.com.ar"]');
+    if (link?.href && /SHIPPING_ORIGIN(?:%3A|:)10215069/i.test(link.href)) {
       return true;
     }
-    if (
-      card.querySelector(
-        '.poly-component__cbt, .ui-search-item__cbt, [class*="cbt"], [data-testid*="cbt"], [class*="international" i], svg[aria-label*="internacional" i], img[alt*="internacional" i]'
-      )
-    ) {
-      return true;
+
+    const badgeNodes = card.querySelectorAll(
+      '.poly-component__shipping, .ui-search-item__shipping, .poly-component__pills, .poly-shipping, span, p'
+    );
+    for (const node of badgeNodes) {
+      if (
+        node.closest(
+          '.poly-component__title, .ui-search-item__title, h2, h3, a.poly-component__title, .poly-component__seller, .mlpr-inline-host'
+        )
+      ) {
+        continue;
+      }
+      if (node.children.length > 3) continue;
+      const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!text || text.length > 65) continue;
+
+      if (
+        /compra\s+internacional|enviado\s+desde\s+el\s+exterior/i.test(text) ||
+        /\binternacional\s+(?:usa|china|ee\.?\s*uu\.?|estados\s+unidos|exterior|m[eé]xico|europa)\b/i.test(text) ||
+        /^internacional$/i.test(text)
+      ) {
+        return true;
+      }
     }
-    const text = card.innerText || '';
-    return /\b(?:compra\s+)?internacional\b|enviado\s+desde\s+el\s+exterior/i.test(text);
+
+    return false;
   }
 
   function findListingCardPrice(card) {
@@ -1112,25 +1062,7 @@
     return null;
   }
 
-  async function processListingCard(card, inViewport = false) {
-    if (!settings.enabled || !settings.enableListings) return;
-    if (!isListingCardCBT(card)) return;
-
-    const priceEl = findListingCardPrice(card);
-    if (!priceEl) return;
-
-    const currentRead = readAndesPriceElement(priceEl);
-    if (!currentRead) return;
-
-    if (
-      priceEl.dataset.mlprStatus === 'applied' &&
-      currentRead.fractionText === priceEl.dataset.mlprAppliedFraction
-    ) {
-      return;
-    }
-
-    if (priceEl.dataset.mlprStatus === 'loading') return;
-
+  function extractListingCardContext(card, currentRead) {
     const link = card.querySelector('a[href*="mercadolibre.com.ar"]');
     const itemUrl = link?.href || null;
     let itemId = null;
@@ -1148,108 +1080,243 @@
       else if (pathItemMatch && !pMatch) itemId = `MLA${pathItemMatch[2]}`.toUpperCase();
     }
 
-    const freeShipping = /(env[ií]o\s+(internacional\s+)?gratis|llega\s+gratis)/i.test(
-      card.innerText || ''
-    );
-    const zipCode = extractZipCode(null);
+    return {
+      itemId,
+      productId,
+      variationId: null,
+      zipCode: extractZipCode(null),
+      basePrice: currentRead.amount,
+      currency: currentRead.currency,
+      itemUrl,
+      isListingCard: true,
+    };
+  }
 
-    priceEl.dataset.mlprStatus = 'loading';
-    priceEl.dataset.mlprOrigFraction = currentRead.fractionText;
-    priceEl.dataset.mlprOrigCents = currentRead.centsText;
-    priceEl.dataset.mlprOrigAria = priceEl.getAttribute('aria-label') || '';
-    priceEl.dataset.mlprBasePrice = String(currentRead.amount);
-    priceEl.dataset.mlprCurrency = currentRead.currency;
+  function removeCardFromPendingQueue(card) {
+    for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+      if (pendingQueue[i].card === card) {
+        pendingQueue.splice(i, 1);
+      }
+    }
+  }
 
-    setLoadingIndicator(priceEl, true);
+  function enqueueCardForAutoQuery(entry) {
+    if (tabCircuitBreakerTripped || !settings.enabled) return;
+    if (inFlightCards.has(entry.card)) return;
+    if (pendingQueue.some((item) => item.card === entry.card)) return;
 
-    const cardTitle =
-      card.querySelector('.poly-component__title, .ui-search-item__title, h2, h3')?.textContent?.trim() || '';
-
-    // Solo usar _csrf de la página actual si ya estamos en www.mercadolibre.com.ar (el de listado es otro subdominio y da 403)
-    const pageCsrf =
-      location.hostname === 'www.mercadolibre.com.ar'
-        ? document.querySelector('input[name="_csrf"]')?.value ||
-          document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') ||
-          null
-        : null;
-
-    const response = await sendRuntimeMessage({
-      type: 'CALCULATE_REAL_PRICE',
-      payload: {
-        itemId,
-        productId,
-        variationId: null,
-        zipCode,
-        pageCsrf,
-        basePrice: currentRead.amount,
-        currency: currentRead.currency,
-        itemUrl,
-        isListingCard: true,
-        inViewport,
-        productMeta: { title: cardTitle, breadcrumbs: [], categoryId: null },
-        level1: {
-          importTax: null,
-          shippingCost: freeShipping ? 0 : null,
-          freeShipping,
-        },
-      },
+    pendingQueue.push(entry);
+    // Ordenar por posición visual (arriba hacia abajo, izquierda a derecha)
+    pendingQueue.sort((a, b) => {
+      const ra = a.card.getBoundingClientRect();
+      const rb = b.card.getBoundingClientRect();
+      if (Math.abs(ra.top - rb.top) > 24) return ra.top - rb.top;
+      return ra.left - rb.left;
     });
 
-    if (!settings.enabled || !settings.enableListings || !document.body.contains(priceEl)) {
-      return;
+    pumpListingQueue();
+  }
+
+  function pumpListingQueue() {
+    while (activeWorkerCount < CLIENT_CONCURRENCY && pendingQueue.length > 0) {
+      if (!settings.enabled || tabCircuitBreakerTripped) {
+        pendingQueue.length = 0;
+        break;
+      }
+
+      const next = pendingQueue.shift();
+      const { card, priceEl, ctx, origRead } = next;
+
+      // Si la tarjeta salió del DOM o salió del viewport antes de su turno, descartarla sin consultar
+      if (!document.body.contains(card) || !document.body.contains(priceEl) || !visibleCards.has(card)) {
+        continue;
+      }
+
+      if (priceEl.dataset.mlprStatus === 'applied' || priceEl.dataset.mlprStatus === 'warn') {
+        if (listingObserver) listingObserver.unobserve(card);
+        continue;
+      }
+
+      activeWorkerCount += 1;
+      inFlightCards.add(card);
+      priceEl.dataset.mlprStatus = 'loading';
+      priceEl.dataset.mlprOrigFraction = origRead.fractionText;
+      priceEl.dataset.mlprOrigCents = origRead.centsText;
+      priceEl.dataset.mlprOrigAria = priceEl.getAttribute('aria-label') || '';
+      priceEl.dataset.mlprBasePrice = String(origRead.amount);
+      priceEl.dataset.mlprCurrency = origRead.currency;
+
+      setLoadingIndicator(priceEl, true);
+
+      sendRuntimeMessage({
+        type: 'CALCULATE_REAL_PRICE',
+        payload: ctx,
+      })
+        .then((response) => {
+          if (!settings.enabled || !document.body.contains(priceEl)) return;
+
+          if (!response?.ok || !response.data || !Number.isFinite(response.data.totalPrice)) {
+            if (response?.circuitBreaker || response?.errorCode === 'login_required') {
+              tripCircuitBreaker(response.message);
+              showWarningIndicator(priceEl, response.message, true);
+              return;
+            }
+            if (response?.message && response.errorCode !== 'disabled') {
+              showWarningIndicator(priceEl, response.message, true);
+              if (listingObserver) listingObserver.unobserve(card);
+            } else {
+              restorePriceElement(priceEl);
+            }
+            return;
+          }
+
+          applyRealPriceInPlace(priceEl, response.data, true);
+          if (listingObserver) listingObserver.unobserve(card);
+        })
+        .finally(() => {
+          inFlightCards.delete(card);
+          activeWorkerCount = Math.max(0, activeWorkerCount - 1);
+          if (!tabCircuitBreakerTripped && pendingQueue.length > 0) {
+            pumpListingQueue();
+          }
+        });
+    }
+  }
+
+  async function handleVisibleBatch(cardsBatch) {
+    if (!settings.enabled || !cardsBatch.length) return;
+
+    // Prioridad: tarjetas más arriba en pantalla primero (arriba -> abajo, izquierda -> derecha)
+    cardsBatch.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      if (Math.abs(ra.top - rb.top) > 24) return ra.top - rb.top;
+      return ra.left - rb.left;
+    });
+
+    const prepared = [];
+    for (const card of cardsBatch) {
+      if (!document.body.contains(card) || !isListingCardCBT(card)) continue;
+      const priceEl = findListingCardPrice(card);
+      if (!priceEl) continue;
+      const currentRead = readAndesPriceElement(priceEl);
+      if (!currentRead) continue;
+
+      if (
+        priceEl.dataset.mlprStatus === 'applied' &&
+        currentRead.fractionText === priceEl.dataset.mlprAppliedFraction
+      ) {
+        if (listingObserver) listingObserver.unobserve(card);
+        continue;
+      }
+      if (priceEl.dataset.mlprStatus === 'loading' || priceEl.dataset.mlprStatus === 'warn') {
+        continue;
+      }
+
+      const ctx = extractListingCardContext(card, currentRead);
+      prepared.push({ card, priceEl, ctx, origRead: currentRead });
     }
 
-    if (!response?.ok || !response.data || response.data.accuracy !== 'exact') {
-      restorePriceElement(priceEl);
-      return;
+    if (!prepared.length) return;
+
+    // 1. Verificar caché local en UNA sola llamada IPC (0 delay, 0 requests de red)
+    const batchCacheRes = await sendRuntimeMessage({
+      type: 'CHECK_CACHED_BATCH',
+      payload: { items: prepared.map((item) => item.ctx) },
+    });
+
+    if (!settings.enabled) return;
+
+    const cachedList = Array.isArray(batchCacheRes?.results) ? batchCacheRes.results : [];
+    const toQuery = [];
+    for (let i = 0; i < prepared.length; i += 1) {
+      const item = prepared[i];
+      const res = cachedList[i];
+      const { card, priceEl, origRead } = item;
+      if (!document.body.contains(priceEl)) continue;
+
+      if (res?.hit && res.data && Number.isFinite(res.data.totalPrice)) {
+        priceEl.dataset.mlprOrigFraction = origRead.fractionText;
+        priceEl.dataset.mlprOrigCents = origRead.centsText;
+        priceEl.dataset.mlprOrigAria = priceEl.getAttribute('aria-label') || '';
+        priceEl.dataset.mlprBasePrice = String(origRead.amount);
+        priceEl.dataset.mlprCurrency = origRead.currency;
+        applyRealPriceInPlace(priceEl, res.data, true);
+        if (listingObserver) listingObserver.unobserve(card);
+      } else if (!tabCircuitBreakerTripped && visibleCards.has(card)) {
+        toQuery.push(item);
+      }
     }
 
-    applyRealPriceInPlace(priceEl, response.data, true);
+    if (!toQuery.length || tabCircuitBreakerTripped) return;
+
+    // 2. Cero tiempo muerto: pre-calentar en paralelo TODOS los shipping_options + CSRF de carrito + UNA cart-list
+    const prewarmItems = toQuery
+      .filter((x) => x.ctx.itemId && x.ctx.zipCode)
+      .map((x) => ({ itemId: x.ctx.itemId, zipCode: x.ctx.zipCode }));
+    if (prewarmItems.length > 0) {
+      sendRuntimeMessage({
+        type: 'PREWARM_VIEWPORT_BATCH',
+        payload: { items: prewarmItems },
+      });
+    }
+
+    // 3. Encolar con prioridad visual (arriba -> abajo) y arrancar hasta 8 slots en paralelo
+    for (const item of toQuery) {
+      enqueueCardForAutoQuery(item);
+    }
+  }
+
+  function ensureListingObserver() {
+    if (listingObserver) return listingObserver;
+    listingObserver = new IntersectionObserver(
+      (entries) => {
+        const newlyVisible = [];
+        for (const entry of entries) {
+          const card = entry.target;
+          if (entry.isIntersecting) {
+            visibleCards.add(card);
+            newlyVisible.push(card);
+          } else {
+            visibleCards.delete(card);
+            // Si salió del viewport antes de que le toque su turno, remover de la cola
+            removeCardFromPendingQueue(card);
+          }
+        }
+        if (newlyVisible.length > 0) {
+          handleVisibleBatch(newlyVisible);
+        }
+      },
+      { root: null, rootMargin: '0px', threshold: 0.05 }
+    );
+    return listingObserver;
   }
 
   function scanListingCards() {
-    if (!settings.enabled || !settings.enableListings) return;
+    if (!settings.enabled) return;
 
-    const cards = document.querySelectorAll('.ui-search-layout__item, .poly-card');
-    if (!cards.length) return;
+    const rawCards = document.querySelectorAll(
+      '.poly-card, .ui-search-layout__item, .andes-carousel-snapped__slide, .ui-recommendations-carousel__item'
+    );
+    if (!rawCards.length) return;
 
-    if (!listingIntersectionObserver) {
-      listingIntersectionObserver = new IntersectionObserver(
-        (entries) => {
-          const intersecting = [];
-          for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
-            const card = entry.target;
-            listingIntersectionObserver.unobserve(card);
-            const rect = card.getBoundingClientRect();
-            const inViewport = rect.top < window.innerHeight && rect.bottom > 0;
-            intersecting.push({ card, inViewport, top: rect.top });
-          }
+    const observer = ensureListingObserver();
 
-          // Resolver primero las tarjetas visibles en pantalla (arriba hacia abajo), luego precarga
-          intersecting.sort((a, b) => {
-            if (a.inViewport !== b.inViewport) return a.inViewport ? -1 : 1;
-            return a.top - b.top;
-          });
-
-          for (const item of intersecting) {
-            processListingCard(item.card, item.inViewport);
-          }
-        },
-        { rootMargin: '1200px 0px' }
-      );
-    }
-
-    cards.forEach((card) => {
-      if (card.dataset.mlprObserved) return;
+    rawCards.forEach((card) => {
+      if (card.dataset.mlprObserved === '1') return;
+      // Evitar duplicar observación cuando un contenedor envuelve a un .poly-card interno
+      if (!card.classList.contains('poly-card') && card.querySelector('.poly-card')) return;
+      // No tocar el buybox principal de un PDP
+      if (card.closest('.ui-pdp-container__row--main-actions, .ui-pdp-buybox')) return;
       if (!isListingCardCBT(card)) return;
+
       card.dataset.mlprObserved = '1';
-      listingIntersectionObserver.observe(card);
+      observer.observe(card);
     });
   }
 
   // ==========================================================================
-  // MutationObserver para reaccionar a React (cambio de color/talle/navegación)
+  // MutationObserver para reaccionar a React (variantes / navegación SPA / carruseles)
   // ==========================================================================
 
   function scheduleSync() {
@@ -1258,8 +1325,9 @@
       clearTimeout(pdpSyncTimer);
       pdpSyncTimer = setTimeout(() => {
         syncProductPage(false);
+        scanListingCards();
       }, 150);
-    } else if (settings.enableListings) {
+    } else {
       clearTimeout(listingSyncTimer);
       listingSyncTimer = setTimeout(() => {
         scanListingCards();
@@ -1270,10 +1338,10 @@
   function isOwnMutation(mutation) {
     const target = mutation.target;
     if (target instanceof Element) {
-      if (target.closest('.mlpr-inline-host, #mlpr-floating-tooltip')) return true;
+      if (target.closest('.mlpr-inline-host, #mlpr-floating-tooltip, #mlpr-circuit-banner')) return true;
       if (target.hasAttribute('data-mlpr-own')) return true;
     }
-    if (target?.parentElement?.closest?.('.mlpr-inline-host, #mlpr-floating-tooltip')) {
+    if (target?.parentElement?.closest?.('.mlpr-inline-host, #mlpr-floating-tooltip, #mlpr-circuit-banner')) {
       return true;
     }
     return false;
@@ -1295,7 +1363,7 @@
   }
 
   // ==========================================================================
-  // Mensajes desde el Popup (diagnóstico y cambios en vivo)
+  // Mensajes desde el Popup
   // ==========================================================================
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -1307,11 +1375,10 @@
         const isPdp = isProductPage();
         const priceMatch = isPdp ? findMainPdpPriceElement() : null;
         const currentRead = priceMatch ? readAndesPriceElement(priceMatch.element) : null;
-        const ids = extractIdsFromPage(bridgeState);
+        const buyNowForm = isPdp ? extractBuyNowFormFromDom() : null;
+        const ids = extractIdsFromPage(bridgeState, buyNowForm);
         const zipCode = extractZipCode(bridgeState);
-        const domSignals = isPdp
-          ? collectScopedPdpDomSignals(currentRead?.currency || 'ARS')
-          : null;
+        const domSignals = isPdp ? collectScopedPdpDomSignals() : null;
 
         sendResponse({
           ok: true,
@@ -1327,75 +1394,11 @@
             domCurrency: currentRead?.currency || null,
             domCurrentFraction: currentRead?.fractionText || null,
             domSignals,
-            bridgeState,
-            lastAppliedResult: lastPdpResult
-              ? { ...lastPdpResult, _level2Traces: undefined }
-              : null,
+            circuitBreakerTripped: tabCircuitBreakerTripped,
+            pendingQueueLength: pendingQueue.length,
+            lastAppliedResult: lastPdpResult || null,
           },
         });
-      })();
-      return true;
-    }
-
-    if (message.type === 'SAME_ORIGIN_BUY_NOW_FETCH') {
-      (async () => {
-        try {
-          const { url, method = 'POST', fields = {}, isJsonApi = false, csrfToken = null } = message.payload || {};
-          if (!url) {
-            sendResponse({ ok: false, error: 'Missing URL' });
-            return;
-          }
-          const targetOrigin = new URL(url, location.href).origin;
-          if (targetOrigin !== location.origin) {
-            sendResponse({ ok: false, error: 'Cross-origin not allowed in tab fallback' });
-            return;
-          }
-
-          const fetchInit = {
-            method,
-            credentials: 'include',
-            redirect: 'follow',
-            headers: {
-              Accept: isJsonApi
-                ? 'application/json, text/plain, */*'
-                : 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-            },
-          };
-          if (isJsonApi) {
-            fetchInit.headers['X-Requested-With'] = 'XMLHttpRequest';
-          }
-          if (csrfToken) {
-            fetchInit.headers['x-csrf-token'] = csrfToken;
-          }
-
-          let finalRequestUrl = url;
-          if (method === 'GET') {
-            const u = new URL(url);
-            for (const [k, v] of Object.entries(fields)) {
-              if (!u.searchParams.has(k)) u.searchParams.set(k, String(v));
-            }
-            finalRequestUrl = u.toString();
-          } else if (!isJsonApi && Object.keys(fields).length > 0) {
-            const bodyParams = new URLSearchParams();
-            for (const [k, v] of Object.entries(fields)) {
-              bodyParams.append(k, String(v));
-            }
-            fetchInit.headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
-            fetchInit.body = bodyParams.toString();
-          }
-
-          const res = await fetch(finalRequestUrl, fetchInit);
-          const text = await res.text();
-          sendResponse({
-            ok: true,
-            status: res.status,
-            finalUrl: res.url || finalRequestUrl,
-            contentType: res.headers.get('content-type') || '',
-            bodyText: text,
-          });
-        } catch (err) {
-          sendResponse({ ok: false, error: String(err?.message || err) });
-        }
       })();
       return true;
     }
@@ -1407,12 +1410,8 @@
         if (settings.enabled) {
           if (isProductPage()) {
             await syncProductPage(Boolean(message.bypassCache));
-          } else if (settings.enableListings) {
-            document.querySelectorAll('[data-mlpr-observed]').forEach((el) => {
-              delete el.dataset.mlprObserved;
-            });
-            scanListingCards();
           }
+          scanListingCards();
         }
         sendResponse({ ok: true });
       })();
@@ -1435,13 +1434,8 @@
       return;
     }
 
-    const stateChanged = prev.enabled !== settings.enabled;
-
-    if (stateChanged) {
+    if (prev.enabled !== settings.enabled) {
       restoreAllModifiedPrices();
-      document.querySelectorAll('[data-mlpr-observed]').forEach((el) => {
-        delete el.dataset.mlprObserved;
-      });
       scheduleSync();
     }
   });
@@ -1451,8 +1445,8 @@
   // ==========================================================================
 
   async function init() {
-    // No interferir nunca en páginas de checkout real del usuario
-    if (/^\/(gz\/checkout|checkout)\b/i.test(location.pathname)) return;
+    // No interferir nunca en checkout ni en carrito real del usuario
+    if (/^\/(gz\/checkout|checkout|gz\/cart|cart)\b/i.test(location.pathname)) return;
 
     await loadSettings();
     startObserver();
@@ -1461,9 +1455,8 @@
 
     if (isProductPage()) {
       await syncProductPage(false);
-    } else {
-      scanListingCards();
     }
+    scanListingCards();
   }
 
   init();

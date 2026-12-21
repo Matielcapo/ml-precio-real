@@ -238,6 +238,16 @@
 
     if (componentsRoot && typeof componentsRoot === 'object') {
       out.componentKeys = Object.keys(componentsRoot).slice(0, 80);
+      // Señal directa y confiable de Compra Internacional en PDP de Mercado Libre:
+      // cbt_summary o cbt_taxes_summary explícitamente VISIBLE.
+      if (componentsRoot.cbt_summary?.state === 'VISIBLE') {
+        out.extracted.isCBT = true;
+        out.extracted.cbtReasons.push('component:cbt_summary:VISIBLE');
+      }
+      if (componentsRoot.cbt_taxes_summary?.state === 'VISIBLE') {
+        out.extracted.isCBT = true;
+        out.extracted.cbtReasons.push('component:cbt_taxes_summary:VISIBLE');
+      }
       let sampleCount = 0;
       for (const compKey of Object.keys(componentsRoot)) {
         if (sampleCount >= 8) break;
@@ -248,8 +258,8 @@
       }
     }
 
-    const MAX_NODES_PER_SOURCE = 3500;
-    const MAX_DEPTH = 13;
+    const MAX_NODES_PER_SOURCE = 8000;
+    const MAX_DEPTH = 16;
     const ex = out.extracted;
     let visitedCount = 0;
 
@@ -263,6 +273,8 @@
       if (!node || typeof node !== 'object') return;
       if (depth > MAX_DEPTH || visitedCount >= MAX_NODES_PER_SOURCE) return;
       if (visited.has(node)) return;
+      // No inspeccionar componentes ocultos (evita falsos positivos en publicaciones locales)
+      if (!Array.isArray(node) && node.state === 'HIDDEN') return;
       visited.add(node);
       visitedCount += 1;
 
@@ -322,8 +334,8 @@
         const key = keys[i];
         if (PII_KEY_RE.test(key)) continue;
 
-        // Evitar recorrer recomendaciones o carruseles de otros productos para no contaminar el PDP actual
-        if (/^(recommendations|related_searches|carousel|other_products|similar_products)$/i.test(key)) {
+        // Evitar recorrer recomendaciones, carruseles, títulos o descripciones para no contaminar el PDP actual
+        if (/^(recommendations|related_searches|carousel|other_products|similar_products|description|attributes|breadcrumbs|navigation|header|footer)$/i.test(key)) {
           continue;
         }
 

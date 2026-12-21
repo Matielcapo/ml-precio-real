@@ -1,1184 +1,1445 @@
+/**
+ * Service Worker (Background) — ML Precio Real (Compra Internacional) v1.5.0
+ *
+ * Arquitectura v3 optimizada al máximo (0 pestañas, 0 manipulación de DOM del carrito):
+ * 1. Pre-calentamiento en paralelo (PREWARM_VIEWPORT_BATCH):
+ *    - Dispara TODOS los GET /items/:id/shipping_options en paralelo (Promise.all, caché 5 min)
+ *      junto con CSRF exclusivo de /gz/cart/v2 (caché 10 min) y UNA sola llamada a
+ *      GET /gz/cart/v3/api/cart-list (caché 20 s).
+ *    - Sin pausas artificiales (delay = 0 ms).
+ * 2. Alta concurrencia con autoprotección (concurrency = 8 -> 1 sola tanda por pantalla):
+ *    - Pinta el precio exacto en la UI apenas responde /checkout/review/onestep.
+ *    - Validación anti-contaminación (precio neto +-5% y 1 solo ítem); si detecta mezcla real,
+ *      descarta el resultado, baja automáticamente a concurrency = 1, espera drenaje de deletes
+ *      y reintenta en serie.
+ * 3. Borrado garantizado con headers reales de carrito y freno de emergencia:
+ *    - Usa siempre x-csrf-token de /gz/cart/v2 + x-user-flow: cart en POST /gz/cart/v3/api/delete.
+ *    - Cola de borrado controlada (concurrency = 2) para evitar colisiones de lock en el carrito de ML,
+ *      sin bloquear el pintado en pantalla.
+ *    - Si falla aunque sea 1 borrado tras reintento (status != 200 o sin confirmación en body),
+ *      activa deleteEmergencyStop inmediatamente y detiene toda la cola (nunca falla en silencio).
+ */
+
 import {
+  checkOnestepContamination,
   extractBuyNowFormFromHtml,
+  extractCartItemIdsFromV3List,
   parseCheckoutReviewResponse,
+  pickAddressShippingOption,
   sanitizeForDiagnostics,
   sanitizeUrlForDiagnostics,
 } from './mlParser.js';
-import { createCartGuard } from './cartGuard.js';
 
-const CACHE_STORAGE_KEY = 'mlpr_price_cache';
-const SETTINGS_STORAGE_KEY = 'mlpr_settings';
-const LAST_DIAG_STORAGE_KEY = 'mlpr_last_diagnostic';
-const SESSION_CSRF_KEY = 'mlpr_session_csrf';
+const SETTINGS_KEY = 'mlpr_settings';
+const CACHE_KEY = 'mlpr_price_cache';
+const LAST_DIAG_KEY = 'mlpr_last_bg_diag';
+const PENDING_CLEANUPS_KEY = 'mlpr_pending_cart_cleanups';
+const SESSION_CSRF_KEY = 'mlpr_cart_csrf';
 
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutos
-const MAX_CACHE_ENTRIES = 300;
-const CACHE_PERSIST_DEBOUNCE_MS = 400;
-const FETCH_TIMEOUT_MS = 8500;
-const MAX_CONCURRENT_FETCHES = 6;
+const CACHE_SCHEMA_VERSION = 'v15';
+const MAX_CACHE_ENTRIES = 250;
 const CSRF_TTL_MS = 10 * 60 * 1000; // 10 minutos
+const CART_BASELINE_TTL_MS = 20 * 1000; // 20 segundos
+const SHIPPING_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
+const FETCH_TIMEOUT_MS = 15000;
+const INITIAL_CONCURRENCY = 8;
+const DELETE_CONCURRENCY = 2;
 
-const DEFAULT_SETTINGS = Object.freeze({
+const DEFAULT_SETTINGS = {
   enabled: true,
-});
+  debugMode: false,
+};
 
-// Estado en memoria del Service Worker (100% puro fetch, CERO pestañas abiertas)
-const inFlightRequests = new Map();
-const tabDiagnostics = new Map();
-let lastListingTraces = [];
-let memoryCacheMap = null;
-let cacheLoadPromise = null;
-let cachePersistTimer = null;
+// Pool dinámico de checkout (inicia en concurrency = 8; baja a 1 si detecta contaminación real)
+let activeConcurrencyLimit = INITIAL_CONCURRENCY;
+let activeCheckoutCount = 0;
+const checkoutWaitQueue = [];
+const drainWaiters = [];
 
-let cachedCsrfToken = null;
-let cachedCsrfAt = 0;
-let csrfInFlightPromise = null;
+// Pool controlado de borrado (concurrency = 2) para evitar colisiones simultáneas en el carrito de ML
+let activeDeleteCount = 0;
+const deleteWaitQueue = [];
+const inFlightDeletePromises = new Set();
 
-// Controlador de 1 sola pestaña inactiva controlada para limpieza segura del carrito por DOM (v1.4.4)
-const controlledCleanupTabIds = new Set();
+// Seguimiento de aislamiento para diagnóstico
+let isolationDiag = {
+  mode: 'parallel_8',
+  parallelVerifiedCleanCount: 0,
+  downgradedAt: null,
+  downgradeReason: null,
+  downgradeDetails: null,
+};
 
-function waitForTabComplete(tabId, timeoutMs = 12000) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      chrome.tabs.onUpdated.removeListener(onUpdated);
-      chrome.tabs.onRemoved.removeListener(onRemoved);
-      resolve(ok);
-    };
-    const onUpdated = (id, info) => {
-      if (id === tabId && info.status === 'complete') finish(true);
-    };
-    const onRemoved = (id) => {
-      if (id === tabId) finish(false);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    chrome.tabs.onUpdated.addListener(onUpdated);
-    chrome.tabs.onRemoved.addListener(onRemoved);
+// Freno de emergencia: si falla cualquier borrado tras reintento, se detiene TODA la cola
+let deleteEmergencyStop = {
+  tripped: false,
+  trippedAt: null,
+  reason: null,
+  details: null,
+};
 
-    chrome.tabs.get(tabId, (tab) => {
-      if (chrome.runtime.lastError || !tab) finish(false);
-      else if (tab.status === 'complete') finish(true);
-    });
-  });
+// Cachés en memoria para 0 tiempo muerto
+let cartBaselineCache = { itemIds: new Set(), fetchedAt: 0, inFlight: null };
+const shippingOptionCache = new Map();
+const shippingOptionInFlight = new Map();
+const inFlightByCacheKey = new Map();
+let memoryCartCsrf = { token: null, fetchedAt: 0 };
+let csrfRefreshInFlight = null;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function sendCartCleanupToTab(tabId, ops) {
-  return new Promise((resolve) => {
-    chrome.tabs.sendMessage(tabId, { type: 'CLEANUP_CART_DOM_ITEMS', ops }, (res) => {
-      if (chrome.runtime.lastError) {
-        resolve({ ok: false, error: chrome.runtime.lastError.message, results: [] });
-        return;
-      }
-      resolve(res || { ok: false, error: 'empty_cart_cleaner_response', results: [] });
-    });
-  });
-}
-
-async function runDomCleanupInCartTab(ops) {
-  let tabId = null;
-  try {
-    const created = await chrome.tabs.create({
-      url: 'https://www.mercadolibre.com.ar/gz/cart',
-      active: false,
-      pinned: false,
-    });
-    tabId = created?.id ?? null;
-    if (tabId === null) {
-      return { ok: false, error: 'failed_to_create_cleanup_tab', results: [] };
-    }
-    controlledCleanupTabIds.add(tabId);
-
-    const loaded = await waitForTabComplete(tabId, 12000);
-    if (!loaded) {
-      return { ok: false, error: 'cleanup_tab_load_timeout', results: [] };
-    }
-
-    // Dar un breve margen para que el content script cartCleaner.js monte su listener
-    let res = await sendCartCleanupToTab(tabId, ops);
-    if (!res.ok && /Receiving end does not exist/i.test(res.error || '')) {
-      await new Promise((r) => setTimeout(r, 400));
-      res = await sendCartCleanupToTab(tabId, ops);
-    }
-    return res;
-  } catch (err) {
-    return { ok: false, error: String(err?.message || err), results: [] };
-  } finally {
-    if (tabId !== null) {
-      try {
-        await chrome.tabs.remove(tabId);
-      } catch {
-        // la pestaña ya pudo cerrarse
-      }
-      controlledCleanupTabIds.delete(tabId);
-    }
-  }
-}
-
-// Guardián de carrito simplificado: snapshot previo + limpieza por DOM en lote (1 sola pestaña cerrada en finally)
-const cartGuard = createCartGuard({
-  fetchFn: async (url, opts) => {
-    const { response } = await fetchWithTimeout(url, opts, FETCH_TIMEOUT_MS, 7);
-    return response;
-  },
-  storage: chrome.storage.local,
-  runDomCleanupInCartTab,
-  batchDebounceMs: 1600,
-});
-
-let activeFetches = 0;
-const fetchWaitQueue = [];
-
-function acquireFetchSlot(priority = 0) {
-  if (activeFetches < MAX_CONCURRENT_FETCHES) {
-    activeFetches += 1;
+function acquireCheckoutSlot() {
+  if (activeCheckoutCount < activeConcurrencyLimit) {
+    activeCheckoutCount += 1;
     return Promise.resolve();
   }
   return new Promise((resolve) => {
-    fetchWaitQueue.push({ resolve, priority });
+    checkoutWaitQueue.push(resolve);
   });
 }
 
-function releaseFetchSlot() {
-  activeFetches = Math.max(0, activeFetches - 1);
-  if (fetchWaitQueue.length === 0) return;
-
-  // Elegir el pedido de mayor prioridad (PDP=10 > visible=5 > precarga=1)
-  let bestIdx = 0;
-  for (let i = 1; i < fetchWaitQueue.length; i++) {
-    if (fetchWaitQueue[i].priority > fetchWaitQueue[bestIdx].priority) {
-      bestIdx = i;
-    }
+function releaseCheckoutSlot() {
+  activeCheckoutCount = Math.max(0, activeCheckoutCount - 1);
+  while (activeCheckoutCount < activeConcurrencyLimit && checkoutWaitQueue.length > 0) {
+    const nextResolve = checkoutWaitQueue.shift();
+    activeCheckoutCount += 1;
+    nextResolve();
   }
-  const [next] = fetchWaitQueue.splice(bestIdx, 1);
-  if (next) {
-    activeFetches += 1;
-    next.resolve();
+  if (activeCheckoutCount === 0 && drainWaiters.length > 0) {
+    while (drainWaiters.length > 0) {
+      drainWaiters.shift()();
+    }
   }
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS, priority = 0) {
-  await acquireFetchSlot(priority);
+function waitForActiveCheckoutsToDrain() {
+  if (activeCheckoutCount === 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    drainWaiters.push(resolve);
+  });
+}
+
+async function runWithCheckoutSlot(taskFn) {
+  await acquireCheckoutSlot();
+  try {
+    return await taskFn();
+  } finally {
+    releaseCheckoutSlot();
+  }
+}
+
+function acquireDeleteSlot() {
+  if (activeDeleteCount < DELETE_CONCURRENCY) {
+    activeDeleteCount += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    deleteWaitQueue.push(resolve);
+  });
+}
+
+function releaseDeleteSlot() {
+  activeDeleteCount = Math.max(0, activeDeleteCount - 1);
+  while (activeDeleteCount < DELETE_CONCURRENCY && deleteWaitQueue.length > 0) {
+    const nextResolve = deleteWaitQueue.shift();
+    activeDeleteCount += 1;
+    nextResolve();
+  }
+}
+
+async function waitForAllInFlightDeletes() {
+  while (inFlightDeletePromises.size > 0) {
+    await Promise.allSettled(Array.from(inFlightDeletePromises));
+  }
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const startedAt = Date.now();
-
   try {
-    const response = await fetch(url, {
+    return await fetch(url, {
       ...options,
       signal: controller.signal,
     });
-    return {
-      response,
-      durationMs: Date.now() - startedAt,
-    };
   } finally {
     clearTimeout(timer);
-    releaseFetchSlot();
   }
 }
 
+function isChallengeOnlyUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  return /(account-verification|captcha|challenge|gz\/account-verification)/i.test(url);
+}
+
+function isLoginUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  return /(\/jms\/|\/login)/i.test(url);
+}
+
+function isLoginOrChallengeUrl(url) {
+  return isLoginUrl(url) || isChallengeOnlyUrl(url);
+}
+
+function detectCircuitBreaker(status, finalUrl = '', htmlHead = '') {
+  if (status === 429) {
+    return {
+      circuitBreaker: true,
+      errorCode: 'rate_limited',
+      message: 'Mercado Libre limitó temporalmente las consultas (HTTP 429). Cola detenida.',
+    };
+  }
+  if (status === 403) {
+    return {
+      circuitBreaker: true,
+      errorCode: 'forbidden_403',
+      message: 'Mercado Libre rechazó la consulta (HTTP 403). Cola detenida.',
+    };
+  }
+  if (
+    isChallengeOnlyUrl(finalUrl) ||
+    /(captcha|verify you are human|verificaci[oó]n\s+de\s+seguridad)/i.test(htmlHead)
+  ) {
+    return {
+      circuitBreaker: true,
+      errorCode: 'captcha_or_challenge',
+      message: 'Mercado Libre solicitó verificación de seguridad. Cola detenida.',
+    };
+  }
+  return null;
+}
+
 // ============================================================================
-// Configuración y Caché unificada (Catálogo <-> Ficha de producto)
+// Configuración y caché persistente (mlpr_price_cache)
 // ============================================================================
 
 async function getSettings() {
-  const data = await chrome.storage.local.get(SETTINGS_STORAGE_KEY);
+  const data = await chrome.storage.local.get(SETTINGS_KEY);
   return {
     ...DEFAULT_SETTINGS,
-    ...(data[SETTINGS_STORAGE_KEY] || {}),
+    ...(data[SETTINGS_KEY] || {}),
   };
 }
 
-async function saveSettings(partial) {
-  const current = await getSettings();
-  const next = {
-    ...current,
-    ...partial,
+function buildCacheKey(req) {
+  const idPart = (req.itemId || req.productId || req.itemUrl || 'unknown').toUpperCase();
+  const varPart = req.variationId && req.variationId !== 'not_apply' ? String(req.variationId) : '';
+  const zipPart = req.zipCode ? String(req.zipCode) : '';
+  const pricePart = Math.round(Number(req.basePrice) || 0);
+  const curPart = req.currency || 'ARS';
+  return `${CACHE_SCHEMA_VERSION}|${idPart}|v:${varPart}|z:${zipPart}|p:${pricePart}|c:${curPart}`;
+}
+
+async function getCachedPrice(cacheKey) {
+  const data = await chrome.storage.local.get(CACHE_KEY);
+  const cache = data[CACHE_KEY] || {};
+  const entry = cache[cacheKey];
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > CACHE_TTL_MS) return null;
+  return entry.result || null;
+}
+
+async function setCachedPrice(cacheKey, result) {
+  const data = await chrome.storage.local.get(CACHE_KEY);
+  const cache = data[CACHE_KEY] || {};
+  cache[cacheKey] = {
+    cachedAt: Date.now(),
+    result,
   };
-  await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: next });
-  return next;
-}
 
-async function ensureCacheLoaded() {
-  if (memoryCacheMap !== null) return memoryCacheMap;
-  if (!cacheLoadPromise) {
-    cacheLoadPromise = chrome.storage.local
-      .get(CACHE_STORAGE_KEY)
-      .then((data) => {
-        const raw = data[CACHE_STORAGE_KEY];
-        memoryCacheMap = raw && typeof raw === 'object' ? raw : {};
-        return memoryCacheMap;
-      })
-      .catch(() => {
-        memoryCacheMap = {};
-        return memoryCacheMap;
-      })
-      .finally(() => {
-        cacheLoadPromise = null;
-      });
-  }
-  return cacheLoadPromise;
-}
-
-function scheduleCachePersist() {
-  if (cachePersistTimer) return;
-  cachePersistTimer = setTimeout(() => {
-    cachePersistTimer = null;
-    if (!memoryCacheMap) return;
-    chrome.storage.local.set({ [CACHE_STORAGE_KEY]: memoryCacheMap }).catch(() => {});
-  }, CACHE_PERSIST_DEBOUNCE_MS);
-}
-
-function normalizeVariation(v) {
-  if (!v || v === 'not_apply') return '';
-  return String(v).trim();
-}
-
-function buildCacheKeys(req) {
-  const normVar = normalizeVariation(req.variationId);
-  const roundedPrice = Math.round(Number(req.basePrice) || 0);
-  const zip = req.zipCode || '';
-  const cur = req.currency || 'ARS';
-
-  const makeKey = (id) => `v15|${id}|v:${normVar}|z:${zip}|p:${roundedPrice}|c:${cur}`;
-
-  const keys = [];
-  if (req.itemId) keys.push(makeKey(req.itemId.toUpperCase()));
-  if (req.productId) keys.push(makeKey(req.productId.toUpperCase()));
-  if (!keys.length) {
-    const urlPart = req.itemUrl ? req.itemUrl.split('?')[0].split('#')[0] : 'unknown';
-    keys.push(makeKey(urlPart));
-  }
-  return Array.from(new Set(keys));
-}
-
-async function readCacheByKeys(keys) {
-  const map = await ensureCacheLoaded();
-  const now = Date.now();
-  let dirty = false;
-
-  for (const key of keys) {
-    const entry = map[key];
-    if (!entry) continue;
-    if (now - entry.cachedAt > CACHE_TTL_MS) {
-      delete map[key];
-      dirty = true;
-      continue;
-    }
-    if (dirty) scheduleCachePersist();
-    return { key, entry };
-  }
-
-  if (dirty) scheduleCachePersist();
-  return null;
-}
-
-async function writeCacheEntries(keys, result) {
-  const map = await ensureCacheLoaded();
-  const now = Date.now();
-
-  // Guardar entrada compacta sin trazas de debug para mantener storage liviano y rápido
-  const compactResult = { ...result };
-  delete compactResult._level2Traces;
-
-  for (const key of keys) {
-    map[key] = {
-      cachedAt: now,
-      result: compactResult,
-    };
-  }
-
-  const allKeys = Object.keys(map);
-  if (allKeys.length > MAX_CACHE_ENTRIES) {
-    for (const k of allKeys) {
-      if (!map[k] || now - map[k].cachedAt > CACHE_TTL_MS) {
-        delete map[k];
-      }
-    }
-    const remainingKeys = Object.keys(map);
-    if (remainingKeys.length > MAX_CACHE_ENTRIES) {
-      remainingKeys
-        .sort((a, b) => (map[a]?.cachedAt || 0) - (map[b]?.cachedAt || 0))
-        .slice(0, remainingKeys.length - MAX_CACHE_ENTRIES)
-        .forEach((oldestKey) => delete map[oldestKey]);
+  const keys = Object.keys(cache);
+  if (keys.length > MAX_CACHE_ENTRIES) {
+    keys.sort((a, b) => (cache[a]?.cachedAt || 0) - (cache[b]?.cachedAt || 0));
+    const excess = keys.length - MAX_CACHE_ENTRIES;
+    for (let i = 0; i < excess; i += 1) {
+      delete cache[keys[i]];
     }
   }
 
-  scheduleCachePersist();
-}
-
-async function getCacheStats() {
-  const map = await ensureCacheLoaded();
-  const now = Date.now();
-  let validCount = 0;
-  for (const entry of Object.values(map)) {
-    if (entry && now - entry.cachedAt <= CACHE_TTL_MS) {
-      validCount += 1;
-    }
-  }
-  return { count: validCount, ttlMinutes: CACHE_TTL_MS / 60000 };
+  await chrome.storage.local.set({ [CACHE_KEY]: cache });
 }
 
 // ============================================================================
-// Checkout API 100% backend (puro fetch con credentials:'include', 0 pestañas)
+// Journal persistente de limpiezas pendientes (mlpr_pending_cart_cleanups)
 // ============================================================================
 
-function sendSameOriginFetchToTab(tabId, payload) {
-  return new Promise((resolve) => {
-    if (tabId === undefined || tabId === null) {
-      resolve({ ok: false, error: 'No tabId' });
-      return;
-    }
-    try {
-      chrome.tabs.sendMessage(tabId, { type: 'SAME_ORIGIN_BUY_NOW_FETCH', payload }, (res) => {
-        if (chrome.runtime.lastError) {
-          resolve({ ok: false, error: chrome.runtime.lastError.message });
-          return;
-        }
-        resolve(res || { ok: false, error: 'Empty tab response' });
-      });
-    } catch (err) {
-      resolve({ ok: false, error: String(err?.message || err) });
-    }
+let journalWriteChain = Promise.resolve();
+
+function serializeJournalWrite(fn) {
+  const run = journalWriteChain.then(fn, fn);
+  journalWriteChain = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
+
+async function getPendingCleanups() {
+  const data = await chrome.storage.local.get(PENDING_CLEANUPS_KEY);
+  return Array.isArray(data[PENDING_CLEANUPS_KEY]) ? data[PENDING_CLEANUPS_KEY] : [];
+}
+
+function addPendingCleanup(entry) {
+  return serializeJournalWrite(async () => {
+    const list = await getPendingCleanups();
+    list.push(entry);
+    await chrome.storage.local.set({ [PENDING_CLEANUPS_KEY]: list.slice(-80) });
   });
 }
 
-function buildCheckoutInitUrl({ itemId, variationId, shippingOptionId, parentUrl, csrf }) {
-  if (!itemId) return null;
-  const q = new URLSearchParams({
-    quantity: '1',
-    mode: 'page',
-    item_id: itemId,
-    context: 'pdp',
+function removePendingCleanup(opId) {
+  return serializeJournalWrite(async () => {
+    const list = await getPendingCleanups();
+    const next = list.filter((x) => x.opId !== opId);
+    await chrome.storage.local.set({ [PENDING_CLEANUPS_KEY]: next });
   });
-  const normVar = normalizeVariation(variationId);
-  if (normVar) q.set('variation_id', normVar);
-  if (shippingOptionId) q.set('shipping_option_id', String(shippingOptionId));
-  if (parentUrl) q.set('parent_url', parentUrl);
-  if (csrf) q.set('_csrf', csrf);
-  return `https://www.mercadolibre.com.ar/gz/checkout/start/api/init?${q.toString()}`;
 }
 
-function getValidCachedCsrf() {
-  if (cachedCsrfToken && Date.now() - cachedCsrfAt < CSRF_TTL_MS) {
-    return cachedCsrfToken;
-  }
-  return null;
+function updatePendingCleanupError(opId, errorMsg) {
+  return serializeJournalWrite(async () => {
+    const list = await getPendingCleanups();
+    const next = list.map((x) =>
+      x.opId === opId
+        ? {
+            ...x,
+            lastError: String(errorMsg || 'unknown'),
+            lastAttemptAt: Date.now(),
+            attempts: (x.attempts || 0) + 1,
+          }
+        : x
+    );
+    await chrome.storage.local.set({ [PENDING_CLEANUPS_KEY]: next });
+  });
 }
 
-async function loadSessionCsrfIfNeeded() {
-  const mem = getValidCachedCsrf();
-  if (mem) return mem;
+// ============================================================================
+// CSRF token EXCLUSIVO de https://www.mercadolibre.com.ar/gz/cart/v2
+// ============================================================================
+
+function isValidCsrfToken(token) {
+  return typeof token === 'string' && token.trim().length >= 16 && token.trim().length <= 140;
+}
+
+async function saveCartCsrfToken(token) {
+  if (!isValidCsrfToken(token)) return;
+  const clean = token.trim();
+  memoryCartCsrf = { token: clean, fetchedAt: Date.now() };
   try {
-    if (chrome.storage?.session) {
-      const data = await chrome.storage.session.get(SESSION_CSRF_KEY);
-      const entry = data?.[SESSION_CSRF_KEY];
-      if (entry?.token && Date.now() - entry.at < CSRF_TTL_MS) {
-        cachedCsrfToken = entry.token;
-        cachedCsrfAt = entry.at;
-        return cachedCsrfToken;
-      }
-    }
+    await chrome.storage.session.set({ [SESSION_CSRF_KEY]: memoryCartCsrf });
   } catch {
-    // ignorar si session storage no está disponible
-  }
-  return null;
-}
-
-function setCachedCsrf(token) {
-  if (typeof token === 'string' && token.length >= 12) {
-    cachedCsrfToken = token;
-    cachedCsrfAt = Date.now();
-    try {
-      chrome.storage?.session?.set({ [SESSION_CSRF_KEY]: { token, at: cachedCsrfAt } }).catch(() => {});
-    } catch {
-      // ignorar
-    }
+    // ignorar en entornos sin storage.session
   }
 }
 
-function clearCachedCsrf() {
-  cachedCsrfToken = null;
-  cachedCsrfAt = 0;
+async function clearCartCsrfToken() {
+  memoryCartCsrf = { token: null, fetchedAt: 0 };
   try {
-    chrome.storage?.session?.remove(SESSION_CSRF_KEY).catch(() => {});
+    await chrome.storage.session.remove(SESSION_CSRF_KEY);
   } catch {
     // ignorar
   }
 }
 
-async function ensureSessionCsrf(samplePdpUrl, sampleItemId, priority = 8) {
-  const existing = await loadSessionCsrfIfNeeded();
-  if (existing) return { token: existing, source: 'cached' };
-
-  if (csrfInFlightPromise) {
-    return csrfInFlightPromise;
+async function getCachedCartCsrfToken() {
+  if (isValidCsrfToken(memoryCartCsrf.token) && Date.now() - memoryCartCsrf.fetchedAt < CSRF_TTL_MS) {
+    return memoryCartCsrf.token;
   }
-
-  csrfInFlightPromise = (async () => {
-    // 1. Intentar extraer _csrf desde el HTML de una ficha real en www.mercadolibre.com.ar
-    if (samplePdpUrl && /^https:\/\/[^/]*mercadolibre\.com\.ar\//i.test(samplePdpUrl)) {
-      const fromPdp = await fetchBuyboxParamsFromPdpHtml(samplePdpUrl, priority);
-      if (fromPdp?.csrf) {
-        setCachedCsrf(fromPdp.csrf);
-        return { token: fromPdp.csrf, source: 'pdp_html', pdpStatus: fromPdp.status };
-      }
-    }
-
-    // 2. Fallback: intentar desde /gz/checkout/buy?item_id=... en www.mercadolibre.com.ar
-    if (sampleItemId) {
-      const fromBuy = await fetchBuyboxParamsFromPdpHtml(
-        `https://www.mercadolibre.com.ar/gz/checkout/buy?item_id=${encodeURIComponent(sampleItemId)}&quantity=1&mode=page&context=pdp`,
-        priority
-      );
-      if (fromBuy?.csrf) {
-        setCachedCsrf(fromBuy.csrf);
-        return { token: fromBuy.csrf, source: 'buy_html', pdpStatus: fromBuy.status };
-      }
-    }
-
-    // 3. Fallback: home de www.mercadolibre.com.ar
-    const fromHome = await fetchBuyboxParamsFromPdpHtml('https://www.mercadolibre.com.ar/', priority);
-    if (fromHome?.csrf) {
-      setCachedCsrf(fromHome.csrf);
-      return { token: fromHome.csrf, source: 'home_html', pdpStatus: fromHome.status };
-    }
-
-    return { token: null, source: 'none' };
-  })();
-
   try {
-    return await csrfInFlightPromise;
-  } finally {
-    csrfInFlightPromise = null;
-  }
-}
-
-async function fetchShippingOptionId(itemId, zipCode, priority = 0) {
-  if (!itemId) return null;
-  const zip = zipCode ? `?zip_code=${encodeURIComponent(zipCode)}` : '';
-  try {
-    const { response } = await fetchWithTimeout(
-      `https://api.mercadolibre.com/items/${encodeURIComponent(itemId)}/shipping_options${zip}`,
-      {
-        method: 'GET',
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      },
-      4500,
-      priority
-    );
-    if (!response.ok) return null;
-    const json = await response.json();
-    const opts = Array.isArray(json?.options) ? json.options : [];
-    const chosen =
-      opts.find((o) => o?.display === 'recommended' && o?.shipping_option_type === 'address') ||
-      opts.find((o) => o?.display === 'recommended') ||
-      opts.find((o) => o?.shipping_option_type === 'address') ||
-      opts[0];
-    return chosen?.id ? String(chosen.id) : null;
+    const data = await chrome.storage.session.get(SESSION_CSRF_KEY);
+    const saved = data?.[SESSION_CSRF_KEY];
+    if (saved && isValidCsrfToken(saved.token) && Date.now() - (saved.fetchedAt || 0) < CSRF_TTL_MS) {
+      memoryCartCsrf = saved;
+      return saved.token;
+    }
   } catch {
-    return null;
+    // ignorar
   }
+  return null;
 }
 
-async function fetchBuyboxParamsFromPdpHtml(itemUrl, priority = 0) {
-  if (!itemUrl || !/^https:\/\/[^/]*mercadolibre\.com\.ar\//i.test(itemUrl)) {
-    return { status: null, found: false };
+function extractCsrfFromHtml(html) {
+  if (typeof html !== 'string' || !html) return null;
+  const meta1 = html.match(/<meta\b[^>]*\bname=["']csrf[-_]?token["'][^>]*\bcontent=["']([^"']{16,140})["']/i);
+  if (meta1?.[1]) return meta1[1].trim();
+  const meta2 = html.match(/<meta\b[^>]*\bcontent=["']([^"']{16,140})["'][^>]*\bname=["']csrf[-_]?token["']/i);
+  if (meta2?.[1]) return meta2[1].trim();
+  const input1 = html.match(/<input\b[^>]*\bname=["']_csrf["'][^>]*\bvalue=["']([^"']{16,140})["']/i);
+  if (input1?.[1]) return input1[1].trim();
+  const input2 = html.match(/<input\b[^>]*\bvalue=["']([^"']{16,140})["'][^>]*\bname=["']_csrf["']/i);
+  if (input2?.[1]) return input2[1].trim();
+  const jsonCsrf = html.match(/\\?"(?:_csrf|csrf_token|csrfToken|csrf)\\?"\s*:\s*\\?"([A-Za-z0-9_=-]{16,140})\\?"/i);
+  if (jsonCsrf?.[1]) return jsonCsrf[1].trim();
+  return null;
+}
+
+async function ensureCartCsrfToken(forceRefresh = false) {
+  if (!forceRefresh) {
+    const cached = await getCachedCartCsrfToken();
+    if (cached) {
+      return { ok: true, token: cached, source: 'cart_session_cache' };
+    }
   }
-  try {
-    const { response } = await fetchWithTimeout(
-      itemUrl,
-      {
+
+  if (csrfRefreshInFlight) {
+    return csrfRefreshInFlight;
+  }
+
+  csrfRefreshInFlight = (async () => {
+    try {
+      const resp = await fetchWithTimeout('https://www.mercadolibre.com.ar/gz/cart/v2', {
         method: 'GET',
         credentials: 'include',
         redirect: 'follow',
-        headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8' },
-      },
-      6000,
-      priority
-    );
-    if (!response.ok) return { status: response.status, found: false };
-    const html = await response.text();
-    const form = extractBuyNowFormFromHtml(html, response.url || itemUrl);
+        headers: {
+          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      });
 
-    // También extraer _csrf si apareció como query param embebido (ej. _csrf=xxxx en /gz/checkout/buy)
-    let csrf = form.fields?._csrf || null;
-    if (!csrf) {
-      const urlCsrf = html.match(/[?&]_csrf=([A-Za-z0-9_=-]{16,120})/);
-      if (urlCsrf) csrf = urlCsrf[1];
+      const cbEarly = detectCircuitBreaker(resp.status, resp.url);
+      if (cbEarly) {
+        if (resp.status === 403) await clearCartCsrfToken();
+        return { ok: false, ...cbEarly, reason: cbEarly.errorCode };
+      }
+
+      if (isLoginUrl(resp.url) || resp.status === 401) {
+        await clearCartCsrfToken();
+        return { ok: false, loginRequired: true, reason: `cart_page_auth_${resp.status}` };
+      }
+
+      const html = await resp.text();
+      const head = html.slice(0, 4000);
+      const cbHtml = detectCircuitBreaker(resp.status, resp.url, head);
+      if (cbHtml) {
+        return { ok: false, ...cbHtml, reason: cbHtml.errorCode };
+      }
+      if (/(inici[aá]\s+sesi[oó]n|ingres[aá]\s+tu\s+e-?mail)/i.test(head)) {
+        await clearCartCsrfToken();
+        return { ok: false, loginRequired: true, reason: 'cart_page_login_html' };
+      }
+
+      const token = extractCsrfFromHtml(html);
+      if (!isValidCsrfToken(token)) {
+        return { ok: false, loginRequired: true, reason: 'csrf_not_found_in_cart_html' };
+      }
+
+      await saveCartCsrfToken(token);
+      return { ok: true, token, source: 'cart_v2_html' };
+    } catch (err) {
+      return { ok: false, loginRequired: false, reason: `csrf_fetch_error:${err?.message || err}` };
     }
+  })().finally(() => {
+    csrfRefreshInFlight = null;
+  });
 
-    return {
-      status: response.status,
-      finalHost: (() => {
-        try {
-          return new URL(response.url || itemUrl).hostname;
-        } catch {
-          return null;
-        }
-      })(),
-      found: Boolean(form.found || csrf),
-      itemId: form.fields?.item_id || null,
-      variationId: form.fields?.variation_id || null,
-      shippingOptionId: form.fields?.shipping_option_id || null,
-      parentUrl: form.fields?.parent_url || null,
-      csrf,
-    };
-  } catch (err) {
-    return { status: null, found: false, error: String(err?.message || err) };
-  }
+  return csrfRefreshInFlight;
 }
 
-async function postCheckoutInit(initUrl, tabId, csrfToken = null, priority = 0) {
-  let status = null;
-  let bodyText = '';
-  let errorBody = null;
-  let usedSameOrigin = false;
-  let error = null;
+// ============================================================================
+// APIs reales v3 del carrito (con CSRF de /gz/cart/v2 + x-user-flow: cart)
+// ============================================================================
 
-  // Enviar exactamente los mismos headers que funcionaron con 200 OK en el PDP
-  const headers = {
-    Accept: 'application/json, text/plain, */*',
-    'X-Requested-With': 'XMLHttpRequest',
-  };
+async function fetchCartListV3(csrfToken) {
+  const url = 'https://www.mercadolibre.com.ar/gz/cart/v3/api/cart-list';
+  const resp = await fetchWithTimeout(url, {
+    method: 'GET',
+    credentials: 'include',
+    redirect: 'follow',
+    headers: {
+      accept: 'application/json, text/plain, */*',
+      'x-csrf-token': csrfToken,
+      'x-user-flow': 'cart',
+    },
+  });
 
-  try {
-    const { response } = await fetchWithTimeout(
-      initUrl,
-      {
-        method: 'POST',
-        credentials: 'include',
-        redirect: 'follow',
-        headers,
-      },
-      FETCH_TIMEOUT_MS,
-      priority
-    );
-    status = response.status;
-    bodyText = await response.text();
-    if (!response.ok) {
-      errorBody = bodyText.replace(/\s+/g, ' ').slice(0, 180);
-      if ((status === 400 || status === 403 || status === 405) && tabId != null) {
-        const tabRes = await sendSameOriginFetchToTab(tabId, {
-          url: initUrl,
-          method: 'POST',
-          isJsonApi: true,
-          csrfToken,
-        });
-        if (tabRes?.ok) {
-          usedSameOrigin = true;
-          status = tabRes.status;
-          bodyText = tabRes.bodyText || '';
-          if (status < 200 || status >= 300) {
-            errorBody = bodyText.replace(/\s+/g, ' ').slice(0, 180);
-          } else {
-            errorBody = null;
-          }
-        }
-      }
-    }
-  } catch (err) {
-    error = err?.name === 'AbortError' ? 'timeout' : String(err?.message || err);
+  const cb = detectCircuitBreaker(resp.status, resp.url);
+  if (cb) {
+    const snippet = await resp.text().catch(() => '');
+    return {
+      ok: false,
+      status: resp.status,
+      ...cb,
+      loginRequired: resp.status === 403,
+      rawBodySnippet: snippet.slice(0, 350),
+      itemIds: new Set(),
+    };
+  }
+
+  if (isLoginUrl(resp.url) || resp.status === 401) {
+    return { ok: false, status: resp.status, loginRequired: true, itemIds: new Set() };
+  }
+
+  const rawText = await resp.text().catch(() => '');
+  if (!resp.ok) {
+    return {
+      ok: false,
+      status: resp.status,
+      loginRequired: false,
+      rawBodySnippet: rawText.slice(0, 350),
+      itemIds: new Set(),
+    };
   }
 
   let json = null;
-  if (bodyText && bodyText.trim().startsWith('{')) {
+  try {
+    json = JSON.parse(rawText);
+  } catch {
+    return {
+      ok: false,
+      status: resp.status,
+      loginRequired: false,
+      error: 'invalid_json',
+      rawBodySnippet: rawText.slice(0, 350),
+      itemIds: new Set(),
+    };
+  }
+
+  const itemIds = extractCartItemIdsFromV3List(json);
+  return {
+    ok: true,
+    status: resp.status,
+    loginRequired: false,
+    itemIds,
+    isEmpty: Boolean(json?.empty_cart) && itemIds.size === 0,
+  };
+}
+
+async function getCachedCartBaseline(csrfToken, forceRefresh = false) {
+  if (!forceRefresh && cartBaselineCache.fetchedAt > 0 && Date.now() - cartBaselineCache.fetchedAt < CART_BASELINE_TTL_MS) {
+    return {
+      ok: true,
+      status: 200,
+      itemIds: cartBaselineCache.itemIds,
+      fromBaselineCache: true,
+    };
+  }
+
+  if (cartBaselineCache.inFlight) {
+    return cartBaselineCache.inFlight;
+  }
+
+  cartBaselineCache.inFlight = (async () => {
+    let res = await fetchCartListV3(csrfToken);
+    if (!res.ok && res.status === 401) {
+      const refreshed = await ensureCartCsrfToken(true);
+      if (refreshed.ok) {
+        res = await fetchCartListV3(refreshed.token);
+      }
+    }
+    if (res.ok) {
+      cartBaselineCache.itemIds = res.itemIds;
+      cartBaselineCache.fetchedAt = Date.now();
+    }
+    return { ...res, fromBaselineCache: false };
+  })().finally(() => {
+    cartBaselineCache.inFlight = null;
+  });
+
+  return cartBaselineCache.inFlight;
+}
+
+async function deleteCartItemV3Once(itemId, csrfToken) {
+  const url = `https://www.mercadolibre.com.ar/gz/cart/v3/api/delete?itemId=${encodeURIComponent(itemId)}`;
+  const resp = await fetchWithTimeout(url, {
+    method: 'POST',
+    credentials: 'include',
+    redirect: 'follow',
+    headers: {
+      accept: 'application/json, text/plain, */*',
+      'content-type': 'application/json',
+      'x-csrf-token': csrfToken,
+      'x-user-flow': 'cart',
+    },
+    body: JSON.stringify({ _action: 'delete' }),
+  });
+
+  const rawText = await resp.text().catch(() => '');
+  const rawBodySnippet = rawText.slice(0, 400);
+
+  if (isLoginOrChallengeUrl(resp.url) || resp.status === 401 || resp.status === 403) {
+    return {
+      ok: false,
+      confirmedByBody: false,
+      status: resp.status,
+      authError: true,
+      snackbarMessage: null,
+      rawBodySnippet,
+    };
+  }
+
+  let bodyJson = null;
+  try {
+    bodyJson = JSON.parse(rawText);
+  } catch {
+    bodyJson = null;
+  }
+
+  const snackbarMessage = bodyJson?.snackbar?.message || null;
+  const confirmedByBody = Boolean(snackbarMessage && /eliminaste|eliminado|quitaste/i.test(snackbarMessage));
+
+  return {
+    ok: resp.ok,
+    confirmedByBody,
+    status: resp.status,
+    authError: false,
+    snackbarMessage,
+    rawBodySnippet,
+  };
+}
+
+async function deleteCartItemV3WithRetry(itemId, csrfToken) {
+  let activeToken = csrfToken;
+  let lastResult = null;
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
-      json = JSON.parse(bodyText);
-    } catch {
-      json = null;
+      const res = await deleteCartItemV3Once(itemId, activeToken);
+      lastResult = { ...res, attempt };
+      if (res.ok && res.confirmedByBody) return lastResult;
+
+      if (attempt === 1) {
+        if (res.authError || !res.ok) {
+          const refreshed = await ensureCartCsrfToken(true);
+          if (refreshed.ok) {
+            activeToken = refreshed.token;
+          }
+        }
+        await sleep(250);
+      }
+    } catch (err) {
+      lastResult = {
+        ok: false,
+        confirmedByBody: false,
+        status: 0,
+        error: String(err?.message || err),
+        rawBodySnippet: null,
+        attempt,
+      };
+      if (attempt === 1) {
+        await sleep(250);
+      }
     }
   }
 
-  return { status, ok: status >= 200 && status < 300, json, errorBody, usedSameOrigin, error };
+  return lastResult || { ok: false, confirmedByBody: false, status: 0, error: 'unknown_delete_failure' };
 }
 
 /**
- * Pipeline 100% backend (puro fetch, 0 pestañas abiertas, cola priorizada):
- *  Paso 1: POST /gz/checkout/start/api/init?item_id=... -> JSON { deeplink: "/checkout/review/onestep?..." }
- *  Paso 2: GET deeplink -> HTML SSR (fast-path ~6.5 KB en Resumen de compra)
- *  Paso 3: parseCheckoutReviewResponse -> Producto + Envío + Impuestos + Total (Exacto ML)
+ * Ejecuta el borrado en cola controlada (DELETE_CONCURRENCY = 2) sin bloquear la UI.
+ * Si falla tras reintento (status != 200 o sin confirmación en body), activa deleteEmergencyStop
+ * inmediatamente para que nunca falle en silencio ni siga acumulando productos.
  */
-async function fetchExactCheckoutViaApi(req, tabId) {
-  const startedAt = Date.now();
-  const currency = req.currency || 'ARS';
-  const basePrice = Number(req.basePrice) || 0;
-  const formFields = req.buyNowForm?.fields || {};
-  const priority = !req.isListingCard ? 10 : req.inViewport ? 5 : 1;
-
-  // Si vino _csrf fresco de www.mercadolibre.com.ar, guardarlo en caché de sesión
-  let csrfSource = 'none';
-  if (formFields._csrf) {
-    setCachedCsrf(formFields._csrf);
-    csrfSource = 'pdp_form';
-  } else if (req.pageCsrf) {
-    setCachedCsrf(req.pageCsrf);
-    csrfSource = 'www_page_csrf';
-  } else if (getValidCachedCsrf()) {
-    csrfSource = 'cached';
-  }
-
-  let params = {
-    itemId: formFields.item_id || req.itemId || null,
-    variationId: formFields.variation_id || req.variationId || null,
-    shippingOptionId: formFields.shipping_option_id || null,
-    parentUrl: formFields.parent_url || (req.productId ? `/p/${req.productId}` : null),
-    csrf: formFields._csrf || req.pageCsrf || getValidCachedCsrf() || null,
-  };
-
-  const trace = {
-    name: 'checkout_api_2step',
-    isListingCard: Boolean(req.isListingCard),
-    priority,
-    fetchedPdpForm: false,
-    pdpFetchStatus: null,
-    hasCsrf: Boolean(params.csrf),
-    csrfSource,
-    step1Url: null,
-    step1Status: null,
-    step1ErrorBody: null,
-    step1Keys: [],
-    usedSameOrigin: false,
-    step2Url: null,
-    step2Status: null,
-    durationMs: null,
-    found: false,
-    blockedReason: null,
-    parsedDebug: null,
-    error: null,
-  };
-
-  // Si en una tarjeta del catálogo/home falta itemId, resolverlo livianamente desde la ficha
-  if (!params.itemId && req.itemUrl) {
-    const fromHtml = await fetchBuyboxParamsFromPdpHtml(req.itemUrl, priority);
-    trace.fetchedPdpForm = true;
-    trace.pdpFetchStatus = fromHtml?.status ?? null;
-    if (fromHtml?.found) {
-      if (fromHtml.csrf) {
-        setCachedCsrf(fromHtml.csrf);
-        trace.csrfSource = 'pdp_html_itemid';
-      }
-      params = {
-        ...params,
-        itemId: fromHtml.itemId || params.itemId,
-        variationId: fromHtml.variationId || params.variationId,
-        shippingOptionId: fromHtml.shippingOptionId || params.shippingOptionId,
-        parentUrl: fromHtml.parentUrl || params.parentUrl,
-        csrf: fromHtml.csrf || params.csrf || getValidCachedCsrf(),
-      };
-    }
-  }
-
-  if (!params.itemId) {
-    trace.error = 'Missing itemId for checkout init';
-    return { trace, parsed: null, resolvedItemId: null };
-  }
-
-  // En paralelo: asegurar _csrf de www.mercadolibre.com.ar (1 sola vez para todo el catálogo!) y shipping_option_id
-  const [csrfInfo, resolvedShipOpt] = await Promise.all([
-    params.csrf
-      ? Promise.resolve({ token: params.csrf, source: trace.csrfSource })
-      : ensureSessionCsrf(req.itemUrl, params.itemId, Math.max(priority, 8)),
-    params.shippingOptionId
-      ? Promise.resolve(params.shippingOptionId)
-      : fetchShippingOptionId(params.itemId, req.zipCode, priority),
-  ]);
-  if (csrfInfo?.token) {
-    params.csrf = csrfInfo.token;
-    trace.csrfSource = csrfInfo.source;
-  }
-  if (resolvedShipOpt) params.shippingOptionId = resolvedShipOpt;
-  trace.hasCsrf = Boolean(params.csrf);
-
-  // Envolver inicio de checkout + lectura de resumen + limpieza de carrito con lock por itemId
-  return cartGuard.withItemLock(params.itemId, async () => {
-    const guardStart = await cartGuard.beginVerification({
-      itemId: params.itemId,
-      productId: req.productId || null,
-      variationId: params.variationId,
-      addedQty: 1,
-    });
-    let didCallCheckoutInit = false;
-    let parsedResult = null;
-    let cartCleanup = { status: 'not_needed', error: null };
-
+function launchManagedCartDelete(itemId, opId, csrfToken) {
+  const promise = (async () => {
+    await acquireDeleteSlot();
     try {
-      // Paso 1: POST /gz/checkout/start/api/init
-      let initUrl = buildCheckoutInitUrl(params);
-      trace.step1Url = sanitizeUrlForDiagnostics(initUrl);
-      didCallCheckoutInit = true;
-      let initRes = await postCheckoutInit(initUrl, tabId, params.csrf, priority);
-
-      // Si dio 403, refrescar _csrf desde la ficha real de www.mercadolibre.com.ar y reintentar 1 vez
-      if ((!initRes.ok || !initRes.json?.deeplink) && !trace.fetchedPdpForm && req.itemUrl) {
-        if (initRes.status === 403) {
-          clearCachedCsrf();
-        }
-        const fromHtml = await fetchBuyboxParamsFromPdpHtml(req.itemUrl, priority);
-        trace.fetchedPdpForm = true;
-        trace.pdpFetchStatus = fromHtml?.status ?? null;
-        if (fromHtml?.csrf) {
-          setCachedCsrf(fromHtml.csrf);
-          trace.csrfSource = 'pdp_html_retry';
-        }
-        if (fromHtml?.itemId || fromHtml?.csrf) {
-          params = {
-            ...params,
-            itemId: fromHtml.itemId || params.itemId,
-            shippingOptionId: fromHtml.shippingOptionId || params.shippingOptionId,
-            parentUrl: fromHtml.parentUrl || params.parentUrl,
-            csrf: fromHtml.csrf || null,
-          };
-          trace.hasCsrf = Boolean(params.csrf);
-          initUrl = buildCheckoutInitUrl(params);
-          trace.step1Url = sanitizeUrlForDiagnostics(initUrl);
-          initRes = await postCheckoutInit(initUrl, tabId, params.csrf, priority);
-        }
+      const del = await deleteCartItemV3WithRetry(itemId, csrfToken);
+      if (del.ok && del.confirmedByBody) {
+        await removePendingCleanup(opId);
+        return del;
       }
 
-      trace.step1Status = initRes.status;
-      trace.step1ErrorBody = initRes.errorBody || null;
-      trace.usedSameOrigin = initRes.usedSameOrigin;
-      trace.step1Keys = initRes.json ? Object.keys(initRes.json).slice(0, 12) : [];
-      if (initRes.error) trace.error = initRes.error;
-
-      const deeplinkRaw = initRes.json?.deeplink || null;
-      if (!deeplinkRaw || typeof deeplinkRaw !== 'string') {
-        trace.durationMs = Date.now() - startedAt;
-        trace.blockedReason = initRes.ok ? 'no_deeplink_in_init_json' : `init_http_${initRes.status || 'err'}`;
-      } else {
-        let deeplinkUrl = null;
-        try {
-          deeplinkUrl = new URL(deeplinkRaw, 'https://www.mercadolibre.com.ar').href;
-        } catch {
-          trace.durationMs = Date.now() - startedAt;
-          trace.blockedReason = 'invalid_deeplink';
-        }
-
-        if (deeplinkUrl) {
-          trace.step2Url = sanitizeUrlForDiagnostics(deeplinkUrl);
-
-          // Paso 2: GET deeplink (/checkout/review/onestep?session_id=...) — puro HTML SSR, 0 pestañas
-          try {
-            const { response: r2 } = await fetchWithTimeout(
-              deeplinkUrl,
-              {
-                method: 'GET',
-                credentials: 'include',
-                redirect: 'follow',
-                headers: {
-                  Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-                },
-              },
-              FETCH_TIMEOUT_MS,
-              priority
-            );
-
-            trace.step2Status = r2.status;
-            trace.durationMs = Date.now() - startedAt;
-
-            if (!r2.ok) {
-              trace.blockedReason = `onestep_http_${r2.status}`;
-            } else {
-              const html2 = await r2.text();
-              const finalUrl2 = r2.url || deeplinkUrl;
-              parsedResult = parseCheckoutReviewResponse(html2, finalUrl2, basePrice, currency);
-              trace.found = Boolean(parsedResult.found);
-              trace.blockedReason = parsedResult.blockedReason;
-              trace.parsedDebug = parsedResult.debug;
-            }
-          } catch (err) {
-            trace.durationMs = Date.now() - startedAt;
-            trace.error = err?.name === 'AbortError' ? 'timeout' : String(err?.message || err);
-          }
-        }
-      }
+      // Freno de emergencia si falla un borrado
+      const httpInfo = del.status ? `HTTP ${del.status}` : del.error || 'sin respuesta';
+      const reasonMsg = `Freno de emergencia: falló el borrado de ${itemId} (${httpInfo}). Cola detenida.`;
+      deleteEmergencyStop = {
+        tripped: true,
+        trippedAt: new Date().toISOString(),
+        reason: reasonMsg,
+        details: { itemId, ...del },
+      };
+      await updatePendingCleanupError(opId, `${httpInfo}:${del.rawBodySnippet || ''}`);
+      return del;
     } finally {
-      // Limpieza segura por DOM en lote SIEMPRE (éxito, error, timeout o producto no disponible)
-      if (guardStart?.op && didCallCheckoutInit) {
-        try {
-          cartCleanup = await cartGuard.finishVerification(guardStart.op);
-        } catch (cleanupErr) {
-          cartCleanup = { status: 'cleanup_schedule_error', error: String(cleanupErr?.message || cleanupErr) };
-        }
-        trace.cartCleanup = cartCleanup;
+      releaseDeleteSlot();
+    }
+  })().finally(() => {
+    inFlightDeletePromises.delete(promise);
+  });
+
+  inFlightDeletePromises.add(promise);
+  return promise;
+}
+
+// ============================================================================
+// Recuperación segura de operaciones interrumpidas (al iniciar / despertar SW)
+// ============================================================================
+
+async function recoverPendingCartDeletes() {
+  const pending = await getPendingCleanups();
+  if (!pending.length) return { recovered: 0, remaining: 0 };
+
+  return runWithCheckoutSlot(async () => {
+    const currentList = await getPendingCleanups();
+    if (!currentList.length) return { recovered: 0, remaining: 0 };
+
+    const csrfRes = await ensureCartCsrfToken(false);
+    if (!csrfRes.ok) {
+      return { recovered: 0, remaining: currentList.length, reason: csrfRes.reason };
+    }
+
+    const cartRes = await fetchCartListV3(csrfRes.token);
+    if (!cartRes.ok) {
+      return { recovered: 0, remaining: currentList.length, reason: `cart_list_${cartRes.status}` };
+    }
+
+    let recovered = 0;
+    for (const entry of currentList) {
+      if (!entry || entry.preExisting !== false || !/^MLA\d+$/i.test(String(entry.itemId || ''))) {
+        await removePendingCleanup(entry?.opId);
+        continue;
+      }
+
+      const normId = entry.itemId.toUpperCase();
+      if (!cartRes.itemIds.has(normId)) {
+        await removePendingCleanup(entry.opId);
+        recovered += 1;
+        continue;
+      }
+
+      const del = await deleteCartItemV3WithRetry(normId, csrfRes.token);
+      if (del.ok && del.confirmedByBody) {
+        await removePendingCleanup(entry.opId);
+        recovered += 1;
+      } else {
+        await updatePendingCleanupError(entry.opId, `http_${del.status}`);
       }
     }
 
-    return { trace, parsed: parsedResult, resolvedItemId: params.itemId, cartCleanup };
+    const after = await getPendingCleanups();
+    return { recovered, remaining: after.length };
   });
 }
 
-async function runLevel2Probes(req, partialState, tabId) {
-  const traces = [];
-  let importTax = partialState.importTax;
-  let importTaxCurrency = partialState.importTaxCurrency;
-  let importTaxSource = partialState.importTaxSource;
-  let shippingCost = partialState.shippingCost;
-  let shippingCurrency = partialState.shippingCurrency;
-  let shippingKnown = partialState.shippingKnown;
-  let exactTotalPrice = null;
-  let exactProductPrice = null;
-  let resolvedItemId = req.itemId || null;
+// ============================================================================
+// Validación previa de envío a domicilio (caché + deduplicación en paralelo)
+// ============================================================================
 
-  const currency = req.currency || 'ARS';
+async function resolveValidAddressShippingOption(itemId, zipCode, pdpFormFields = {}) {
+  const normId = String(itemId || '').toUpperCase();
+  const shipKey = `${normId}|${zipCode || ''}`;
 
-  // Sonda principal (tanto en catálogo como en ficha): 2-step checkout API puro fetch (0 pestañas)
-  if (importTax === null) {
-    const apiRes = await fetchExactCheckoutViaApi(req, tabId);
-    traces.push(apiRes.trace);
-    if (apiRes.resolvedItemId && !resolvedItemId) resolvedItemId = apiRes.resolvedItemId;
-
-    if (apiRes.parsed?.found && typeof apiRes.parsed.importTax === 'number') {
-      importTax = apiRes.parsed.importTax;
-      importTaxCurrency = currency;
-      importTaxSource = 'level2_checkout_api';
-      if (apiRes.parsed.freeShipping || typeof apiRes.parsed.shippingCost === 'number') {
-        shippingCost = apiRes.parsed.freeShipping ? 0 : apiRes.parsed.shippingCost;
-        shippingCurrency = currency;
-        shippingKnown = true;
-      }
-      if (typeof apiRes.parsed.totalPrice === 'number') exactTotalPrice = apiRes.parsed.totalPrice;
-      if (typeof apiRes.parsed.productPrice === 'number') exactProductPrice = apiRes.parsed.productPrice;
-
-      return {
-        importTax,
-        importTaxCurrency,
-        importTaxSource,
-        shippingCost,
-        shippingCurrency,
-        shippingKnown,
-        exactTotalPrice,
-        exactProductPrice,
-        resolvedItemId,
-        traces,
-      };
+  if (zipCode) {
+    const cached = shippingOptionCache.get(shipKey);
+    if (cached && Date.now() - cached.fetchedAt < SHIPPING_CACHE_TTL_MS) {
+      return { ...cached.result, fromShippingCache: true };
     }
+
+    if (shippingOptionInFlight.has(shipKey)) {
+      return shippingOptionInFlight.get(shipKey);
+    }
+
+    const reqPromise = (async () => {
+      const url = `https://api.mercadolibre.com/items/${encodeURIComponent(normId)}/shipping_options?zip_code=${encodeURIComponent(zipCode)}`;
+      try {
+        const resp = await fetchWithTimeout(url, {
+          method: 'GET',
+          credentials: 'include',
+          headers: { accept: 'application/json' },
+        });
+
+        const cb = detectCircuitBreaker(resp.status, resp.url);
+        if (cb) {
+          return { ok: false, ...cb, source: 'shipping_options_cb' };
+        }
+
+        if (resp.ok) {
+          const json = await resp.json();
+          const picked = pickAddressShippingOption(json);
+          const result = picked
+            ? {
+                ok: true,
+                shippingOptionId: picked.optionId,
+                shippingCost: picked.shippingCost,
+                freeShipping: picked.freeShipping,
+                source: 'shipping_options_api',
+              }
+            : {
+                ok: false,
+                errorCode: 'not_available_for_address',
+                message: 'Producto no disponible para tu dirección actual.',
+                source: 'shipping_options_api_empty_address',
+              };
+          shippingOptionCache.set(shipKey, { fetchedAt: Date.now(), result });
+          return result;
+        }
+
+        if (resp.status === 404) {
+          const result = {
+            ok: false,
+            errorCode: 'not_available_for_address',
+            message: 'Publicación no disponible.',
+            source: 'shipping_options_api_404',
+          };
+          shippingOptionCache.set(shipKey, { fetchedAt: Date.now(), result });
+          return result;
+        }
+      } catch {
+        // Fallback abajo si la API pública falla por red
+      }
+      return null;
+    })().finally(() => {
+      shippingOptionInFlight.delete(shipKey);
+    });
+
+    shippingOptionInFlight.set(shipKey, reqPromise);
+    const apiResult = await reqPromise;
+    if (apiResult) return apiResult;
+  }
+
+  const formShipId = pdpFormFields?.shipping_option_id;
+  if (formShipId && /^\d{4,}$/.test(String(formShipId).trim())) {
+    return {
+      ok: true,
+      shippingOptionId: String(formShipId).trim(),
+      shippingCost: null,
+      freeShipping: false,
+      source: 'buybox_form_fallback',
+    };
+  }
+
+  if (!zipCode) {
+    return {
+      ok: false,
+      errorCode: 'missing_zip_code',
+      message: 'Ingresá tu código postal en Mercado Libre para calcular el precio exacto.',
+      source: 'no_zip_and_no_form_shipping',
+    };
   }
 
   return {
-    importTax,
-    importTaxCurrency,
-    importTaxSource,
-    shippingCost,
-    shippingCurrency,
-    shippingKnown,
-    exactTotalPrice,
-    exactProductPrice,
-    resolvedItemId,
-    traces,
+    ok: false,
+    errorCode: 'not_available_for_address',
+    message: 'Producto no disponible para tu dirección actual.',
+    source: 'no_address_shipping_option',
   };
 }
 
-// ============================================================================
-// Orquestador principal (solo precio EXACTO de Mercado Libre, sin estimaciones)
-// ============================================================================
+/**
+ * Pre-calienta en paralelo TODOS los GET /items/:id/shipping_options visibles
+ * junto con CSRF de /gz/cart/v2 y UNA sola llamada a GET /gz/cart/v3/api/cart-list (caché 20 s).
+ */
+async function prewarmViewportBatch(items = []) {
+  if (!Array.isArray(items) || !items.length || deleteEmergencyStop.tripped) {
+    return { ok: true, warmed: 0 };
+  }
 
-async function recordDiagnostic(tabId, snapshot) {
-  if (tabId !== undefined && tabId !== null) {
-    tabDiagnostics.set(tabId, snapshot);
+  const tasks = [];
+
+  tasks.push(
+    (async () => {
+      const csrfRes = await ensureCartCsrfToken(false);
+      if (csrfRes.ok) {
+        await getCachedCartBaseline(csrfRes.token, false);
+      }
+    })()
+  );
+
+  const seen = new Set();
+  for (const item of items) {
+    const id = item?.itemId && /^MLA\d+$/i.test(item.itemId) ? item.itemId.toUpperCase() : null;
+    const zip = item?.zipCode ? String(item.zipCode) : null;
+    if (!id || !zip) continue;
+    const key = `${id}|${zip}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tasks.push(resolveValidAddressShippingOption(id, zip, {}));
   }
-  try {
-    await chrome.storage.local.set({ [LAST_DIAG_STORAGE_KEY]: snapshot });
-  } catch {
-    // ignorar
-  }
+
+  await Promise.allSettled(tasks);
+  return { ok: true, warmed: seen.size };
 }
 
-function stripSensitiveRequestForDiag(req) {
-  if (!req || typeof req !== 'object') return req;
-  const clone = { ...req };
-  if (clone.buyNowForm && typeof clone.buyNowForm === 'object') {
-    clone.buyNowForm = {
-      found: Boolean(clone.buyNowForm.found),
-      action: sanitizeUrlForDiagnostics(clone.buyNowForm.action),
-      formActionRaw: sanitizeUrlForDiagnostics(clone.buyNowForm.formActionRaw),
-      method: clone.buyNowForm.method,
-      formId: clone.buyNowForm.formId,
-      buttonText: clone.buyNowForm.buttonText,
-      fieldNames: clone.buyNowForm.fieldNames || [],
+// ============================================================================
+// Flujo principal: Alta concurrencia (8) + Anti-contaminación + Borrado seguro
+// ============================================================================
+
+async function runCheckoutAttempt(req, cacheKey, { isSerialRetry = false } = {}) {
+  if (deleteEmergencyStop.tripped) {
+    return {
+      ok: false,
+      circuitBreaker: true,
+      errorCode: 'delete_failed_emergency_stop',
+      message: deleteEmergencyStop.reason || 'Freno de emergencia activo: falló el borrado del carrito.',
+      deleteFailure: deleteEmergencyStop.details,
     };
   }
-  return sanitizeForDiagnostics(clone);
-}
 
-async function resolveRealPrice(req, senderTab) {
-  const tabId = senderTab?.id;
-  const cacheKeys = buildCacheKeys(req);
-  const primaryCacheKey = cacheKeys[0];
+  const startedAt = Date.now();
+  const modeAtStart = activeConcurrencyLimit > 1 ? `parallel_${activeConcurrencyLimit}` : 'serial_1';
+  const trace = {
+    startedAt: new Date(startedAt).toISOString(),
+    modeAtStart,
+    isSerialRetry,
+    itemId: req.itemId || null,
+    productId: req.productId || null,
+    zipCode: req.zipCode || null,
+    isListingCard: Boolean(req.isListingCard),
+    steps: [],
+  };
 
-  // 1. Caché compartida entre catálogo y ficha (TTL 30 min)
-  if (!req.bypassCache) {
-    const hit = await readCacheByKeys(cacheKeys);
-    if (hit) {
-      const cachedResult = { ...hit.entry.result, fromCache: true };
-      if (!req.isListingCard) {
-        await recordDiagnostic(tabId, {
-          capturedAt: new Date().toISOString(),
-          fromCache: true,
-          cacheKey: hit.key,
-          request: stripSensitiveRequestForDiag(req),
-          result: sanitizeForDiagnostics({ ...cachedResult, _level2Traces: undefined }),
-          level2Traces: cachedResult._level2Traces || [],
-        });
-      }
-      return cachedResult;
-    }
-  }
-
-  for (const k of cacheKeys) {
-    if (inFlightRequests.has(k)) {
-      return inFlightRequests.get(k);
-    }
-  }
-
-  const workPromise = (async () => {
-    const currency = req.currency === 'USD' ? 'USD' : 'ARS';
-    const basePrice = Number(req.basePrice) || 0;
-    const l1 = req.level1 || {};
-
-    let importTax =
-      typeof l1.importTax === 'number' && Number.isFinite(l1.importTax) && l1.importTax >= 0
-        ? l1.importTax
-        : null;
-    let importTaxCurrency = l1.importTaxCurrency || currency;
-    let importTaxSource = importTax !== null ? `level1:${l1.importTaxSourcePath || 'state'}` : null;
-
-    let shippingKnown = Boolean(l1.freeShipping) || (typeof l1.shippingCost === 'number' && l1.shippingCost >= 0);
-    let shippingCost = l1.freeShipping ? 0 : typeof l1.shippingCost === 'number' ? l1.shippingCost : null;
-    let shippingCurrency = l1.shippingCurrency || currency;
-    let exactTotalPrice = null;
-    let exactProductPrice = null;
-
-    let level2Traces = [];
-    let resolvedLevel = importTax !== null ? 'level1_state' : null;
-    let resolvedItemId = req.itemId || null;
-
-    if (importTax === null || !shippingKnown) {
-      const l2 = await runLevel2Probes(
-        req,
-        {
-          importTax,
-          importTaxCurrency,
-          importTaxSource,
-          shippingCost,
-          shippingCurrency,
-          shippingKnown,
-        },
-        tabId
-      );
-      level2Traces = l2.traces;
-      if (l2.resolvedItemId) resolvedItemId = l2.resolvedItemId;
-
-      if (importTax === null && l2.importTax !== null) {
-        importTax = l2.importTax;
-        importTaxCurrency = l2.importTaxCurrency;
-        importTaxSource = l2.importTaxSource;
-        resolvedLevel = l2.importTaxSource || 'level2_checkout_api';
-      }
-      if (!shippingKnown && l2.shippingKnown) {
-        shippingCost = l2.shippingCost;
-        shippingCurrency = l2.shippingCurrency;
-        shippingKnown = true;
-      }
-      if (l2.exactTotalPrice !== null) exactTotalPrice = l2.exactTotalPrice;
-      if (l2.exactProductPrice !== null) exactProductPrice = l2.exactProductPrice;
-    }
-
-    let finalResult;
-
-    if (importTax !== null) {
-      const exactBase = exactProductPrice !== null ? exactProductPrice : basePrice;
-      const keepCents = resolvedLevel === 'level2_checkout_api' || currency === 'USD';
-      const fmt = (v) => (keepCents ? Math.round(v * 100) / 100 : Math.round(v));
-
-      const roundedBase = fmt(exactBase);
-      const roundedShip = fmt(shippingKnown && shippingCost !== null ? shippingCost : 0);
-      const roundedTax = fmt(importTax);
-      const totalPrice =
-        exactTotalPrice !== null
-          ? fmt(exactTotalPrice)
-          : fmt(roundedBase + roundedShip + roundedTax);
-
-      finalResult = {
-        exact: true,
-        currency,
-        basePrice: roundedBase,
-        shippingCost: roundedShip,
-        shippingKnown,
-        importTax: roundedTax,
-        totalPrice,
-        accuracy: 'exact',
-        badgeLabel: 'Exacto ML',
-        source: resolvedLevel || 'level1_state',
-        importTaxSource,
-        fromCache: false,
-        _level2Traces: level2Traces,
-      };
-
-      // Solo cachear resultados EXACTOS verificados con ML
-      const keysToWrite = buildCacheKeys({ ...req, itemId: resolvedItemId || req.itemId });
-      await writeCacheEntries(keysToWrite, finalResult);
-    } else {
-      // Sin estimaciones: si ML no devolvió el checkout exacto, devolver unavailable y NO reemplazar el precio
-      finalResult = {
-        exact: false,
-        accuracy: 'unavailable',
-        blockedReason: level2Traces[0]?.blockedReason || level2Traces[0]?.error || 'checkout_unavailable',
-        fromCache: false,
-        _level2Traces: level2Traces,
-      };
-    }
-
-    if (!req.isListingCard) {
-      await recordDiagnostic(tabId, {
-        capturedAt: new Date().toISOString(),
-        fromCache: false,
-        cacheKey: primaryCacheKey,
-        request: stripSensitiveRequestForDiag(req),
-        result: sanitizeForDiagnostics({ ...finalResult, _level2Traces: undefined }),
-        level2Traces,
-      });
-    } else {
-      lastListingTraces.push({
-        capturedAt: new Date().toISOString(),
-        itemId: resolvedItemId || req.itemId,
+  const saveDiag = (outcome) => {
+    const diagPayload = {
+      capturedAt: new Date().toISOString(),
+      cacheKey,
+      durationMs: Date.now() - startedAt,
+      isolation: { ...isolationDiag, activeConcurrencyLimit },
+      deleteEmergencyStop: sanitizeForDiagnostics(deleteEmergencyStop),
+      request: sanitizeForDiagnostics({
+        itemId: req.itemId,
         productId: req.productId,
-        accuracy: finalResult.accuracy,
-        source: finalResult.source || null,
-        blockedReason: finalResult.blockedReason || null,
-        basePrice: finalResult.basePrice ?? null,
-        importTax: finalResult.importTax ?? null,
-        totalPrice: finalResult.totalPrice ?? null,
-        trace: level2Traces[0] || null,
-      });
-      if (lastListingTraces.length > 5) {
-        lastListingTraces = lastListingTraces.slice(-5);
-      }
-    }
+        variationId: req.variationId,
+        zipCode: req.zipCode,
+        basePrice: req.basePrice,
+        currency: req.currency,
+        itemUrl: sanitizeUrlForDiagnostics(req.itemUrl),
+        isListingCard: Boolean(req.isListingCard),
+      }),
+      trace,
+      outcome: sanitizeForDiagnostics(outcome),
+    };
+    chrome.storage.local.set({ [LAST_DIAG_KEY]: diagPayload }).catch(() => {});
+  };
 
-    return finalResult;
-  })();
+  // Paso 0: Solo leer PDP HTML si falta itemId o (falta zipCode y shipping_option_id)
+  let itemId = req.itemId && /^MLA\d+$/i.test(req.itemId) ? req.itemId.toUpperCase() : null;
+  let pdpFormFields = { ...(req.buyNowForm?.fields || {}) };
+  let parentUrl = pdpFormFields.parent_url || (req.productId ? `/p/${req.productId}` : '/');
 
-  for (const k of cacheKeys) {
-    inFlightRequests.set(k, workPromise);
-  }
-  try {
-    return await workPromise;
-  } finally {
-    for (const k of cacheKeys) {
-      inFlightRequests.delete(k);
-    }
-  }
-}
-
-// ============================================================================
-// Listener de mensajes de Chrome Runtime
-// ============================================================================
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || typeof message !== 'object') return false;
-
-  (async () => {
+  const needsPdpHtml = !itemId || (!req.zipCode && !pdpFormFields.shipping_option_id);
+  if (needsPdpHtml && req.itemUrl && /^https:\/\/[^/]*mercadolibre\.com\.ar\//i.test(req.itemUrl)) {
     try {
-      switch (message.type) {
-        case 'CALCULATE_REAL_PRICE': {
-          const result = await resolveRealPrice(message.payload || {}, sender?.tab);
-          sendResponse({ ok: true, data: result });
-          break;
-        }
-
-        case 'GET_SETTINGS': {
-          const [settings, cacheStats] = await Promise.all([
-            getSettings(),
-            getCacheStats(),
-          ]);
-          sendResponse({ ok: true, data: { settings, cacheStats } });
-          break;
-        }
-
-        case 'UPDATE_SETTINGS': {
-          const next = await saveSettings(message.payload || {});
-          sendResponse({ ok: true, data: next });
-          break;
-        }
-
-        case 'CLEAR_CACHE': {
-          if (cachePersistTimer) {
-            clearTimeout(cachePersistTimer);
-            cachePersistTimer = null;
+      const pdpResp = await fetchWithTimeout(req.itemUrl, {
+        method: 'GET',
+        credentials: 'include',
+        redirect: 'follow',
+        headers: { accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8' },
+      });
+      trace.steps.push({ step: 'fetch_pdp_readonly', status: pdpResp.status });
+      const cbPdp = detectCircuitBreaker(pdpResp.status, pdpResp.url);
+      if (cbPdp) {
+        const fail = { ok: false, ...cbPdp };
+        saveDiag(fail);
+        return fail;
+      }
+      if (pdpResp.ok && !isLoginOrChallengeUrl(pdpResp.url)) {
+        const html = await pdpResp.text();
+        const extracted = extractBuyNowFormFromHtml(html, pdpResp.url);
+        if (extracted.fields) {
+          pdpFormFields = { ...extracted.fields, ...pdpFormFields };
+          if (!itemId && extracted.fields.item_id && /^MLA\d+$/i.test(extracted.fields.item_id)) {
+            itemId = extracted.fields.item_id.toUpperCase();
           }
-          memoryCacheMap = {};
-          lastListingTraces = [];
-          clearCachedCsrf();
-          await chrome.storage.local.remove([
-            CACHE_STORAGE_KEY,
-            'mlpr_fx_cache',
-            'mlpr_checkout_net_trace',
-            'mlpr_last_listing_diag',
-          ]);
-          const cacheStats = await getCacheStats();
-          sendResponse({ ok: true, data: cacheStats });
-          break;
-        }
-
-        case 'GET_DIAGNOSTICS': {
-          const requestedTabId = message.tabId;
-          let diag = requestedTabId != null ? tabDiagnostics.get(requestedTabId) : null;
-          if (!diag) {
-            const stored = await chrome.storage.local.get(LAST_DIAG_STORAGE_KEY);
-            diag = stored[LAST_DIAG_STORAGE_KEY] || null;
+          if (extracted.fields.parent_url) {
+            parentUrl = extracted.fields.parent_url;
           }
-          const cartGuardStatus = await cartGuard.getStatus();
-          sendResponse({
-            ok: true,
-            data: {
-              ...(diag || {}),
-              lastListingTraces,
-              cartGuardStatus,
-            },
-          });
-          break;
         }
-
-        case 'RECOVER_CART_CLEANUPS': {
-          const recovered = await cartGuard.recoverPendingCleanups();
-          sendResponse({ ok: true, data: recovered });
-          break;
-        }
-
-        default:
-          sendResponse({ ok: false, error: `Unknown message type: ${message.type}` });
       }
     } catch (err) {
-      sendResponse({ ok: false, error: String(err?.message || err) });
+      trace.steps.push({ step: 'fetch_pdp_readonly', error: String(err?.message || err) });
     }
-  })();
+  }
 
-  return true;
+  if (!itemId) {
+    const fail = {
+      ok: false,
+      errorCode: 'missing_item_id',
+      message: 'No se pudo identificar la publicación.',
+    };
+    saveDiag(fail);
+    return fail;
+  }
+
+  trace.itemId = itemId;
+
+  // Paso 1 + Paso 2 en paralelo: CSRF exclusivo de /gz/cart/v2 + shipping_option_type === 'address'
+  const [csrfCheck, shipCheck] = await Promise.all([
+    ensureCartCsrfToken(false),
+    resolveValidAddressShippingOption(itemId, req.zipCode, pdpFormFields),
+  ]);
+
+  trace.steps.push({
+    step: 'ensure_cart_csrf',
+    ok: csrfCheck.ok,
+    source: csrfCheck.source || null,
+    reason: csrfCheck.reason || null,
+  });
+  trace.steps.push({
+    step: 'validate_address_shipping',
+    ok: shipCheck.ok,
+    source: shipCheck.source,
+    fromCache: Boolean(shipCheck.fromShippingCache),
+    shippingOptionId: shipCheck.shippingOptionId || null,
+  });
+
+  if (!csrfCheck.ok) {
+    const fail = csrfCheck.circuitBreaker
+      ? { ok: false, circuitBreaker: true, errorCode: csrfCheck.errorCode, message: csrfCheck.message }
+      : {
+          ok: false,
+          errorCode: csrfCheck.loginRequired ? 'login_required' : 'csrf_unavailable',
+          message: csrfCheck.loginRequired
+            ? 'Iniciá sesión en Mercado Libre para ver el precio exacto.'
+            : 'No se pudo validar el token del carrito con Mercado Libre.',
+        };
+    saveDiag(fail);
+    return fail;
+  }
+
+  if (!shipCheck.ok) {
+    const fail = shipCheck.circuitBreaker
+      ? { ok: false, circuitBreaker: true, errorCode: shipCheck.errorCode, message: shipCheck.message }
+      : { ok: false, errorCode: shipCheck.errorCode, message: shipCheck.message };
+    saveDiag(fail);
+    return fail;
+  }
+
+  const activeCsrf = csrfCheck.token;
+
+  // Paso 3: Baseline del carrito (cacheado 20 s)
+  const cartBaseline = await getCachedCartBaseline(activeCsrf, false);
+  trace.steps.push({
+    step: 'cart_list_baseline',
+    ok: cartBaseline.ok,
+    status: cartBaseline.status,
+    fromCache: Boolean(cartBaseline.fromBaselineCache),
+    cartCount: cartBaseline.itemIds.size,
+    preExisting: cartBaseline.itemIds.has(itemId),
+  });
+
+  if (!cartBaseline.ok) {
+    const fail = cartBaseline.circuitBreaker
+      ? { ok: false, circuitBreaker: true, errorCode: cartBaseline.errorCode, message: cartBaseline.message }
+      : {
+          ok: false,
+          errorCode: cartBaseline.loginRequired ? 'login_required' : 'cart_baseline_failed',
+          message: cartBaseline.loginRequired
+            ? 'Iniciá sesión en Mercado Libre para ver el precio exacto.'
+            : 'No se pudo verificar el estado del carrito. Operación cancelada por seguridad.',
+        };
+    saveDiag(fail);
+    return fail;
+  }
+
+  const preExisting = cartBaseline.itemIds.has(itemId);
+  const opId = `${Date.now()}_${itemId}_${Math.random().toString(36).slice(2, 7)}`;
+
+  if (!preExisting) {
+    await addPendingCleanup({
+      opId,
+      itemId,
+      preExisting: false,
+      createdAt: Date.now(),
+      attempts: 0,
+    });
+  }
+
+  let didCallInit = false;
+  let outcome = null;
+
+  try {
+    outcome = await (async () => {
+      // Paso 4: POST /gz/checkout/start/api/init
+      const initUrl = new URL('https://www.mercadolibre.com.ar/gz/checkout/start/api/init');
+      initUrl.searchParams.set('quantity', '1');
+      initUrl.searchParams.set('mode', 'page');
+      initUrl.searchParams.set('item_id', itemId);
+      initUrl.searchParams.set('context', 'pdp');
+      initUrl.searchParams.set('shipping_option_id', shipCheck.shippingOptionId);
+      initUrl.searchParams.set('parent_url', parentUrl);
+      if (req.variationId && req.variationId !== 'not_apply') {
+        initUrl.searchParams.set('variation_id', String(req.variationId));
+      }
+
+      didCallInit = true;
+      const initResp = await fetchWithTimeout(initUrl.toString(), {
+        method: 'POST',
+        credentials: 'include',
+        redirect: 'follow',
+        headers: {
+          accept: 'application/json, text/plain, */*',
+          'x-csrf-token': activeCsrf,
+        },
+      });
+
+      trace.steps.push({ step: 'checkout_init', status: initResp.status });
+
+      const cbInit = detectCircuitBreaker(initResp.status, initResp.url);
+      if (cbInit) {
+        if (initResp.status === 403) await clearCartCsrfToken();
+        return { ok: false, ...cbInit };
+      }
+
+      if (isLoginUrl(initResp.url) || initResp.status === 401) {
+        await clearCartCsrfToken();
+        return {
+          ok: false,
+          errorCode: 'login_required',
+          message: 'Iniciá sesión en Mercado Libre para ver el precio exacto.',
+        };
+      }
+
+      if (!initResp.ok) {
+        return {
+          ok: false,
+          errorCode: 'checkout_init_failed',
+          message: `Mercado Libre no permitió cotizar este producto (HTTP ${initResp.status}).`,
+        };
+      }
+
+      const initJson = await initResp.json();
+      const deeplink = initJson?.deeplink;
+      if (!deeplink || typeof deeplink !== 'string') {
+        return {
+          ok: false,
+          errorCode: 'missing_deeplink',
+          message: 'No se pudo obtener el resumen de impuestos de Mercado Libre.',
+        };
+      }
+
+      const onestepUrl = new URL(deeplink, 'https://www.mercadolibre.com.ar').href;
+
+      // Paso 5: GET /checkout/review/onestep
+      const reviewResp = await fetchWithTimeout(onestepUrl, {
+        method: 'GET',
+        credentials: 'include',
+        redirect: 'follow',
+        headers: {
+          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      });
+
+      trace.steps.push({
+        step: 'checkout_onestep',
+        status: reviewResp.status,
+        finalUrl: sanitizeUrlForDiagnostics(reviewResp.url),
+      });
+
+      const cbReview = detectCircuitBreaker(reviewResp.status, reviewResp.url);
+      if (cbReview) {
+        return { ok: false, ...cbReview };
+      }
+
+      if (isLoginUrl(reviewResp.url) || reviewResp.status === 401) {
+        return {
+          ok: false,
+          errorCode: 'login_required',
+          message: 'Iniciá sesión en Mercado Libre para ver el precio exacto.',
+        };
+      }
+
+      const reviewHtml = await reviewResp.text();
+      const cbReviewHtml = detectCircuitBreaker(reviewResp.status, reviewResp.url, reviewHtml.slice(0, 6000));
+      if (cbReviewHtml) {
+        return { ok: false, ...cbReviewHtml };
+      }
+
+      const expectedBase = Number(req.basePrice) || 0;
+      const parsed = parseCheckoutReviewResponse(
+        reviewHtml,
+        reviewResp.url,
+        expectedBase,
+        req.currency || 'ARS'
+      );
+
+      const contamination = checkOnestepContamination(parsed, expectedBase, 0.05);
+
+      trace.steps.push({
+        step: 'parse_onestep',
+        found: parsed.found,
+        fastPath: parsed.debug?.fastPath || false,
+        itemCount: parsed.itemCount,
+        productPrice: parsed.productPrice,
+        expectedBasePrice: expectedBase,
+        contaminated: contamination.contaminated,
+        contaminationReason: contamination.reason || null,
+        matchedSnippets: parsed.debug?.matchedSnippets || [],
+      });
+
+      if (contamination.contaminated) {
+        activeConcurrencyLimit = 1;
+        isolationDiag = {
+          ...isolationDiag,
+          mode: 'downgraded_to_serial_1',
+          downgradedAt: new Date().toISOString(),
+          downgradeReason: contamination.reason,
+          downgradeDetails: contamination,
+        };
+        return {
+          ok: false,
+          _retrySerial: !isSerialRetry,
+          errorCode: 'onestep_contaminated',
+          message: 'El resumen de checkout mezcló ítems; reintentando en modo serie.',
+          contamination,
+        };
+      }
+
+      if (!parsed.found || !Number.isFinite(parsed.totalPrice)) {
+        return {
+          ok: false,
+          errorCode: parsed.blockedReason || 'tax_not_found',
+          message: 'No se encontró el desglose exacto de impuestos para esta publicación.',
+        };
+      }
+
+      if (activeConcurrencyLimit > 1) {
+        isolationDiag.parallelVerifiedCleanCount += 1;
+      }
+
+      const shippingCost = parsed.shippingCost ?? (parsed.freeShipping ? 0 : 0);
+      const importTax = parsed.importTax ?? 0;
+      const totalPrice = parsed.totalPrice;
+      const basePrice =
+        contamination.netProductPrice &&
+        expectedBase > 0 &&
+        Math.abs(contamination.netProductPrice - expectedBase) / expectedBase <= 0.05
+          ? expectedBase
+          : parsed.productPrice ?? expectedBase;
+
+      const resultData = {
+        accuracy: 'exact',
+        badgeLabel: 'Exacto ML',
+        currency: req.currency || 'ARS',
+        basePrice,
+        importTax,
+        shippingCost,
+        shippingKnown: parsed.shippingCost !== null || parsed.freeShipping,
+        freeShipping: Boolean(parsed.freeShipping || shippingCost === 0),
+        totalPrice,
+        itemId,
+        calculatedAt: Date.now(),
+      };
+
+      await setCachedPrice(cacheKey, resultData);
+      return { ok: true, data: resultData };
+    })();
+  } catch (err) {
+    outcome = {
+      ok: false,
+      errorCode: 'network_error',
+      message: 'Error de red al consultar el precio exacto.',
+      error: String(err?.message || err),
+    };
+  } finally {
+    // Limpieza garantizada con CSRF de /gz/cart/v2 + x-user-flow: cart en cola controlada (concurrency = 2).
+    // - En paralelo: no bloquea el pintado en la UI (velocidad máxima).
+    // - En modo serie (si hubo downgrade): espera confirmación antes de liberar el slot.
+    if (!preExisting) {
+      if (didCallInit) {
+        const delPromise = launchManagedCartDelete(itemId, opId, activeCsrf);
+        trace.steps.push({
+          step: 'cart_delete_v3',
+          dispatchedInBackground: activeConcurrencyLimit > 1,
+        });
+        if (activeConcurrencyLimit === 1) {
+          const delRes = await delPromise;
+          trace.steps.push({
+            step: 'cart_delete_v3_awaited',
+            ok: delRes.ok,
+            confirmedByBody: delRes.confirmedByBody,
+            status: delRes.status,
+            attempt: delRes.attempt,
+          });
+          if (!delRes.ok || !delRes.confirmedByBody) {
+            outcome = {
+              ok: false,
+              circuitBreaker: true,
+              errorCode: 'delete_failed_emergency_stop',
+              message: deleteEmergencyStop.reason || 'Freno de emergencia: falló el borrado del carrito.',
+              deleteFailure: delRes,
+            };
+          }
+        }
+      } else {
+        await removePendingCleanup(opId);
+      }
+    } else {
+      trace.steps.push({ step: 'cart_delete_v3', skipped: 'pre_existing_in_cart' });
+    }
+
+    saveDiag(outcome);
+  }
+
+  return outcome;
+}
+
+async function handleCalculateRealPrice(req) {
+  const settings = await getSettings();
+  if (!settings.enabled) {
+    return { ok: false, errorCode: 'disabled', message: 'Extensión desactivada.' };
+  }
+
+  if (deleteEmergencyStop.tripped) {
+    return {
+      ok: false,
+      circuitBreaker: true,
+      errorCode: 'delete_failed_emergency_stop',
+      message: deleteEmergencyStop.reason || 'Freno de emergencia activo: falló el borrado del carrito.',
+      deleteFailure: deleteEmergencyStop.details,
+    };
+  }
+
+  const cacheKey = buildCacheKey(req);
+  if (!req.bypassCache) {
+    const cached = await getCachedPrice(cacheKey);
+    if (cached) {
+      return { ok: true, fromCache: true, data: cached };
+    }
+  }
+
+  if (inFlightByCacheKey.has(cacheKey)) {
+    return inFlightByCacheKey.get(cacheKey);
+  }
+
+  const promise = (async () => {
+    const first = await runWithCheckoutSlot(() =>
+      runCheckoutAttempt(req, cacheKey, { isSerialRetry: false })
+    );
+
+    if (first?._retrySerial && !deleteEmergencyStop.tripped) {
+      await waitForActiveCheckoutsToDrain();
+      await waitForAllInFlightDeletes();
+      return runWithCheckoutSlot(() =>
+        runCheckoutAttempt(req, cacheKey, { isSerialRetry: true })
+      );
+    }
+
+    return first;
+  })().finally(() => {
+    inFlightByCacheKey.delete(cacheKey);
+  });
+
+  inFlightByCacheKey.set(cacheKey, promise);
+  return promise;
+}
+
+// ============================================================================
+// Mensajería con Content Script y Popup
+// ============================================================================
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || typeof message !== 'object') return false;
+
+  if (message.type === 'PREWARM_VIEWPORT_BATCH') {
+    prewarmViewportBatch(message.payload?.items || [])
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (message.type === 'CHECK_CACHED_BATCH') {
+    (async () => {
+      const items = Array.isArray(message.payload?.items) ? message.payload.items : [];
+      const data = await chrome.storage.local.get(CACHE_KEY);
+      const cache = data[CACHE_KEY] || {};
+      const now = Date.now();
+      const results = items.map((req) => {
+        const key = buildCacheKey(req || {});
+        const entry = cache[key];
+        if (entry && now - entry.cachedAt <= CACHE_TTL_MS && entry.result) {
+          return { hit: true, data: entry.result };
+        }
+        return { hit: false, data: null };
+      });
+      sendResponse({ ok: true, results });
+    })();
+    return true;
+  }
+
+  if (message.type === 'CHECK_CACHED_PRICE') {
+    (async () => {
+      const cacheKey = buildCacheKey(message.payload || {});
+      const cached = await getCachedPrice(cacheKey);
+      sendResponse({ ok: true, hit: Boolean(cached), data: cached || null });
+    })();
+    return true;
+  }
+
+  if (message.type === 'CALCULATE_REAL_PRICE') {
+    handleCalculateRealPrice(message.payload || {})
+      .then((res) => sendResponse(res))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          errorCode: 'internal_error',
+          message: String(err?.message || err),
+        })
+      );
+    return true;
+  }
+
+  if (message.type === 'GET_CACHE_STATS') {
+    (async () => {
+      const data = await chrome.storage.local.get([CACHE_KEY, PENDING_CLEANUPS_KEY]);
+      const cache = data[CACHE_KEY] || {};
+      const now = Date.now();
+      let validCount = 0;
+      for (const entry of Object.values(cache)) {
+        if (entry && now - entry.cachedAt <= CACHE_TTL_MS) validCount += 1;
+      }
+      const pendingCleanups = Array.isArray(data[PENDING_CLEANUPS_KEY])
+        ? data[PENDING_CLEANUPS_KEY].length
+        : 0;
+      sendResponse({
+        ok: true,
+        count: validCount,
+        pendingCleanups,
+        emergencyStopTripped: deleteEmergencyStop.tripped,
+      });
+    })();
+    return true;
+  }
+
+  if (message.type === 'CLEAR_CACHE') {
+    (async () => {
+      await chrome.storage.local.set({ [CACHE_KEY]: {} });
+      shippingOptionCache.clear();
+      cartBaselineCache.fetchedAt = 0;
+      deleteEmergencyStop = { tripped: false, trippedAt: null, reason: null, details: null };
+      activeConcurrencyLimit = INITIAL_CONCURRENCY;
+      isolationDiag = {
+        mode: `parallel_${INITIAL_CONCURRENCY}`,
+        parallelVerifiedCleanCount: 0,
+        downgradedAt: null,
+        downgradeReason: null,
+        downgradeDetails: null,
+      };
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message.type === 'GET_DIAGNOSTIC') {
+    (async () => {
+      const data = await chrome.storage.local.get([SETTINGS_KEY, LAST_DIAG_KEY, PENDING_CLEANUPS_KEY]);
+      sendResponse({
+        ok: true,
+        data: {
+          settings: { ...DEFAULT_SETTINGS, ...(data[SETTINGS_KEY] || {}) },
+          isolation: { ...isolationDiag, activeConcurrencyLimit },
+          deleteEmergencyStop: sanitizeForDiagnostics(deleteEmergencyStop),
+          lastBackgroundRun: data[LAST_DIAG_KEY] || null,
+          pendingCleanups: data[PENDING_CLEANUPS_KEY] || [],
+        },
+      });
+    })();
+    return true;
+  }
+
+  return false;
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabDiagnostics.delete(tabId);
-  if (controlledCleanupTabIds.has(tabId)) {
-    controlledCleanupTabIds.delete(tabId);
-    return;
-  }
-  // Si se cerró una pestaña del usuario durante una verificación, recuperar pendientes de forma segura
-  cartGuard.recoverPendingCleanups().catch(() => {});
+// ============================================================================
+// Ciclo de vida: recuperación segura de limpiezas pendientes
+// ============================================================================
+
+chrome.runtime.onInstalled.addListener(() => {
+  recoverPendingCartDeletes().catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  cartGuard.recoverPendingCleanups().catch(() => {});
+  recoverPendingCartDeletes().catch(() => {});
 });
 
-chrome.runtime.onInstalled.addListener(() => {
-  cartGuard.recoverPendingCleanups().catch(() => {});
-});
-
-// Recuperación segura al despertar el Service Worker MV3
-cartGuard.recoverPendingCleanups().catch(() => {});
+recoverPendingCartDeletes().catch(() => {});

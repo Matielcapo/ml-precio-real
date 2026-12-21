@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ML Precio Real (Compra Internacional)</title>
+  <title>ML Precio Real</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -15,18 +15,18 @@
         <p class="brand-sub">Compra Internacional · Argentina</p>
       </div>
     </div>
-    <span class="version">v1.4.4</span>
+    <span class="version" id="versionBadge">v1.5.0</span>
   </header>
 
   <main class="content">
     <section class="card">
       <div class="toggle-row">
         <div>
-          <div class="label-main" id="stateLabel">Extensión activada</div>
-          <div class="label-sub">Muestra el precio final con impuestos en catálogo y fichas</div>
+          <div class="label-main">Extensión activada</div>
+          <div class="label-sub">Precio exacto automático en fichas, listados y carruseles</div>
         </div>
         <label class="switch">
-          <input type="checkbox" id="toggleEnabled" checked />
+          <input type="checkbox" id="toggleEnabled" />
           <span class="slider"></span>
         </label>
       </div>
@@ -36,13 +36,12 @@
       <div class="cache-header">
         <div>
           <div class="label-main">Caché local (30 min)</div>
-          <div class="label-sub" id="cacheStatsText">0 publicaciones en caché</div>
+          <div class="label-sub" id="cacheCountText">0 publicaciones en caché</div>
         </div>
         <button type="button" id="btnClearCache" class="btn-secondary">Limpiar caché</button>
       </div>
-
-      <button type="button" id="btnCopyDiagnostic" class="btn-secondary btn-diag">
-        Copiar diagnóstico (para reportar errores)
+      <button type="button" id="btnCopyDiag" class="btn-secondary btn-diag">
+        Copiar diagnóstico
       </button>
       <div id="statusToast" class="status-toast" aria-live="polite"></div>
     </section>

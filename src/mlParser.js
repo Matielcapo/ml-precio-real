@@ -975,10 +975,25 @@ function extractResumenFromHtmlSlice(htmlSlice, expectedBasePrice, result) {
   }
 
   if (result.productPrice === null) {
-    const prodRe = /producto\s*(US\$|U\$S|\$)\s*([\d.,]+)/i;
+    const pluralCountMatch =
+      textWindow.match(/productos\s*\(\s*(\d+)\s*\)/i) ||
+      textWindow.match(/\b(\d+)\s+productos\s+en\s+tu\s+compra/i);
+    if (pluralCountMatch) {
+      const count = parseInt(pluralCountMatch[1], 10);
+      if (Number.isFinite(count) && count > 0) {
+        result.itemCount = count;
+      }
+    }
+    const prodRe = /(productos?)(?:\s*\(\s*(\d+)\s*\))?\s*(US\$|U\$S|\$)\s*([\d.,]+)/i;
     const m = textWindow.match(prodRe);
     if (m) {
-      const val = parseMoneyString(m[2]);
+      if (m[2]) {
+        const count = parseInt(m[2], 10);
+        if (Number.isFinite(count) && count > 0) result.itemCount = count;
+      } else if (/^productos$/i.test(m[1])) {
+        result.pluralProducts = true;
+      }
+      const val = parseMoneyString(m[4]);
       if (val !== null && val > 0) {
         result.productPrice = val;
         result.debug.matchedSnippets.push(m[0]);
@@ -1067,6 +1082,8 @@ export function parseCheckoutReviewResponse(bodyText, finalUrl = '', expectedBas
     shippingCost: null,
     freeShipping: false,
     totalPrice: null,
+    itemCount: null,
+    pluralProducts: false,
     blockedReason: null,
     debug: {
       finalUrl: sanitizeUrlForDiagnostics(finalUrl),
@@ -1147,6 +1164,8 @@ export function parseCheckoutReviewResponse(bodyText, finalUrl = '', expectedBas
       shippingCost: null,
       freeShipping: false,
       totalPrice: null,
+      itemCount: null,
+      pluralProducts: false,
       debug: { hasResumenText: false, matchedSnippets: [] },
     };
     extractResumenFromHtmlSlice(bodyText.slice(start, end), expectedBasePrice, probe);
@@ -1157,6 +1176,8 @@ export function parseCheckoutReviewResponse(bodyText, finalUrl = '', expectedBas
       result.shippingCost = probe.shippingCost;
       result.freeShipping = probe.freeShipping;
       result.totalPrice = probe.totalPrice;
+      result.itemCount = probe.itemCount;
+      result.pluralProducts = probe.pluralProducts;
       result.debug.fastPath = true;
       result.debug.hasResumenText = probe.debug.hasResumenText;
       result.debug.matchedSnippets.push(...probe.debug.matchedSnippets);
@@ -1322,4 +1343,159 @@ export function extractBuyNowFormFromHtml(html, baseUrl = 'https://www.mercadoli
   }
   out.found = Boolean(out.action && out.fields.item_id);
   return out;
+}
+
+/**
+ * Extrae el conjunto de item_id (MLA...) presentes en la respuesta JSON de
+ * GET /gz/cart/v3/api/cart-list.
+ */
+export function extractCartItemIdsFromV3List(cartListJson) {
+  const ids = new Set();
+  if (!cartListJson || typeof cartListJson !== 'object') return ids;
+
+  // 1. Fuente principal observada en producción: check_all_items.checkbox.metadata.items
+  const metaItems = cartListJson?.check_all_items?.checkbox?.metadata?.items;
+  if (Array.isArray(metaItems)) {
+    for (const entry of metaItems) {
+      const raw = entry?.item_id || entry?.itemId || entry?.id;
+      if (typeof raw === 'string' && /^MLA\d+$/i.test(raw.trim())) {
+        ids.add(raw.trim().toUpperCase());
+      }
+    }
+  }
+
+  // 2. Respaldo defensivo sobre grouped_items (cbt_cn, cbt_us, local, etc.)
+  const groups = cartListJson?.grouped_items;
+  if (Array.isArray(groups)) {
+    const visited = new WeakSet();
+    const walk = (node, depth) => {
+      if (!node || typeof node !== 'object' || depth > 7 || visited.has(node)) return;
+      visited.add(node);
+      if (Array.isArray(node)) {
+        for (let i = 0; i < Math.min(node.length, 100); i += 1) {
+          walk(node[i], depth + 1);
+        }
+        return;
+      }
+      for (const k of ['item_id', 'itemId']) {
+        const v = node[k];
+        if (typeof v === 'string' && /^MLA\d+$/i.test(v.trim())) {
+          ids.add(v.trim().toUpperCase());
+        }
+      }
+      for (const val of Object.values(node)) {
+        if (val && typeof val === 'object') walk(val, depth + 1);
+      }
+    };
+    walk(groups, 0);
+  }
+
+  return ids;
+}
+
+/**
+ * Selecciona una opción de envío válida a domicilio (shipping_option_type === 'address')
+ * desde GET https://api.mercadolibre.com/items/{itemId}/shipping_options?zip_code={zip}.
+ * Devuelve null si no existe ninguna opción de envío a domicilio disponible para el CP.
+ */
+export function pickAddressShippingOption(shippingOptionsJson) {
+  if (!shippingOptionsJson || typeof shippingOptionsJson !== 'object') return null;
+  const options = Array.isArray(shippingOptionsJson.options) ? shippingOptionsJson.options : [];
+  const addressOptions = options.filter(
+    (opt) =>
+      opt &&
+      typeof opt === 'object' &&
+      opt.shipping_option_type === 'address' &&
+      opt.id !== undefined &&
+      opt.id !== null &&
+      String(opt.id).trim().length > 0
+  );
+  if (!addressOptions.length) return null;
+
+  const chosen =
+    addressOptions.find((opt) => opt.display === 'recommended') || addressOptions[0];
+
+  const cost = typeof chosen.cost === 'number' && Number.isFinite(chosen.cost) ? chosen.cost : null;
+  return {
+    optionId: String(chosen.id).trim(),
+    shippingCost: cost,
+    freeShipping: cost === 0,
+    name: chosen.name || null,
+  };
+}
+
+/**
+ * Validación anti-contaminación para /checkout/review/onestep en concurrencia:
+ * - Rechaza si el resumen muestra >1 ítem ("Productos (2)", "2 productos en tu compra", etc.).
+ * - Compara el precio neto real del producto (Total - Impuestos - Envío) contra expectedBasePrice (+-5%),
+ *   para no dar falsos positivos en publicaciones con descuento donde ML muestra el precio de lista tachado
+ *   en la fila "Producto" y descuenta aparte en el Total.
+ */
+export function checkOnestepContamination(parsed, expectedBasePrice, tolerance = 0.05) {
+  if (!parsed || typeof parsed !== 'object') {
+    return { contaminated: false };
+  }
+
+  if (typeof parsed.itemCount === 'number' && parsed.itemCount > 1) {
+    return {
+      contaminated: true,
+      reason: 'multiple_items_in_summary',
+      itemCount: parsed.itemCount,
+    };
+  }
+
+  if (parsed.pluralProducts === true && parsed.itemCount !== 1) {
+    return {
+      contaminated: true,
+      reason: 'plural_products_label',
+    };
+  }
+
+  const refBase = Number(expectedBasePrice) || 0;
+  if (refBase > 0) {
+    const hasTotalAndTax =
+      typeof parsed.totalPrice === 'number' &&
+      parsed.totalPrice > 0 &&
+      typeof parsed.importTax === 'number' &&
+      parsed.importTax >= 0;
+
+    const netProductPrice = hasTotalAndTax
+      ? Math.round((parsed.totalPrice - parsed.importTax - (parsed.shippingCost || 0)) * 100) / 100
+      : null;
+
+    const netDiff =
+      netProductPrice !== null && netProductPrice > 0
+        ? Math.abs(netProductPrice - refBase) / refBase
+        : null;
+
+    const rowDiff =
+      typeof parsed.productPrice === 'number' && parsed.productPrice > 0
+        ? Math.abs(parsed.productPrice - refBase) / refBase
+        : null;
+
+    // Si el precio neto (Total - Impuestos - Envío) coincide dentro de +-5%, es 100% limpio
+    // (cubre productos con descuento donde la fila "Producto" muestra el precio de lista original).
+    if (netDiff !== null && netDiff <= tolerance) {
+      return { contaminated: false, netProductPrice, netDiff: Math.round(netDiff * 10000) / 10000 };
+    }
+
+    // Si la fila "Producto" coincide dentro de +-5%, también es limpio.
+    if (rowDiff !== null && rowDiff <= tolerance) {
+      return { contaminated: false };
+    }
+
+    // Si ninguno coincide y tenemos al menos uno medido, hubo contaminación real.
+    if (netDiff !== null || rowDiff !== null) {
+      return {
+        contaminated: true,
+        reason: 'subtotal_mismatch',
+        expectedBasePrice: refBase,
+        actualProductPrice: parsed.productPrice,
+        netProductPrice,
+        relDiff: Math.round((netDiff ?? rowDiff) * 1000) / 1000,
+      };
+    }
+  }
+
+  return { contaminated: false };
 }

@@ -17,8 +17,8 @@
   display: inline-block;
   width: 14px;
   height: 14px;
-  border: 2px solid rgba(52, 131, 250, 0.22);
-  border-top-color: #3483fa;
+  border: 2px solid rgba(0, 166, 80, 0.22);
+  border-top-color: #00a650;
   border-radius: 50%;
   animation: mlpr-spin 0.75s linear infinite;
   box-sizing: border-box;
@@ -41,9 +41,8 @@
   transition: opacity 0.2s ease;
 }
 
-/* Botón discreto (i) junto al precio reemplazado (siempre verde = Exacto ML) */
-.mlpr-info-btn,
-.mlpr-info-btn--exact {
+/* Botón discreto (i) verde junto al precio exacto */
+.mlpr-info-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -63,7 +62,7 @@
   font-style: normal;
   line-height: 1;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   box-sizing: border-box;
   vertical-align: middle;
   user-select: none;
@@ -78,15 +77,27 @@
 .mlpr-info-btn:hover,
 .mlpr-info-btn.mlpr-info-btn--hover,
 .mlpr-info-btn:focus-visible,
-.mlpr-info-btn[aria-expanded="true"],
-.mlpr-info-btn--exact:hover,
-.mlpr-info-btn--exact.mlpr-info-btn--hover,
-.mlpr-info-btn--exact:focus-visible,
-.mlpr-info-btn--exact[aria-expanded="true"] {
+.mlpr-info-btn[aria-expanded="true"] {
   background: #00a650;
   border-color: #00a650;
   color: #ffffff;
   outline: none;
+}
+
+/* Botón discreto de aviso (!) cuando falta sesión o no hay envío a domicilio */
+.mlpr-warn-btn {
+  border-color: rgba(217, 119, 6, 0.65);
+  background: rgba(217, 119, 6, 0.1);
+  color: #b45309;
+}
+
+.mlpr-warn-btn:hover,
+.mlpr-warn-btn.mlpr-info-btn--hover,
+.mlpr-warn-btn:focus-visible,
+.mlpr-warn-btn[aria-expanded="true"] {
+  background: #d97706;
+  border-color: #d97706;
+  color: #ffffff;
 }
 
 /* Tooltip flotante montado en document.body para evitar recortes de overflow:hidden */
@@ -150,6 +161,11 @@
   color: #007a3d;
 }
 
+.mlpr-tt-badge--warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
 .mlpr-tt-rows {
   display: flex;
   flex-direction: column;
@@ -190,4 +206,65 @@
   font-size: 14px;
   font-weight: 700;
   color: #007a3d;
+}
+
+.mlpr-tt-msg {
+  margin: 0;
+  font-size: 12.5px;
+  color: rgba(0, 0, 0, 0.78);
+  line-height: 1.4;
+}
+
+/* Aviso discreto de corte de seguridad (429 / 403 / verificación) */
+#mlpr-circuit-banner {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483641;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 340px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #1f2937;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
+  font-family: "Proxima Nova", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.mlpr-cb-dot {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+  font-weight: 700;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mlpr-cb-text {
+  flex: 1;
+}
+
+.mlpr-cb-close {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: #6b7280;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.mlpr-cb-close:hover {
+  color: #111827;
 }
